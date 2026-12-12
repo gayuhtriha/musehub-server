@@ -4,7 +4,8 @@ import {
   MEMORY_RELATION_TYPES,
   MEMORY_SCOPES,
   MEMORY_TYPES,
-  NODE_ROLES,
+  NODE_ID_REGEX,
+  ROLE_SLUG_REGEX,
   SIDE_EFFECT_RISKS,
 } from "./enums.js";
 
@@ -12,7 +13,7 @@ export const CreateTaskSchema = z.object({
   project_id: z.string().min(1).max(128),
   parent_task_id: z.string().min(1).max(128).nullable().optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
-  target_role: z.enum(NODE_ROLES),
+  target_role: z.string().regex(ROLE_SLUG_REGEX, 'Role must match ^[a-z0-9][a-z0-9_-]{1,31}$'),
   objective: z.string().min(1).max(16000),
   context: z.record(z.unknown()).optional().default({}),
   acceptance: z.array(z.string()).optional().default([]),
@@ -121,3 +122,27 @@ export const MemorySearchSchema = z.object({
   top_k: z.number().int().min(1).max(20).optional().default(5),
   detail_level: z.enum(["compact", "full"]).optional().default("compact"),
 });
+
+export const CreateNodeSchema = z.object({
+  node_id: z.string().regex(NODE_ID_REGEX, "node_id must match ^[A-Za-z0-9_-]{2,32}$"),
+  role: z.string().regex(ROLE_SLUG_REGEX, "role must match ^[a-z0-9][a-z0-9_-]{1,31}$"),
+  label: z.string().min(1).max(64).optional(),
+  project_ids: z.array(z.string().min(1).max(128)).min(1).optional(),
+  status: z.enum(["online", "idle", "offline", "disabled"]).optional().default("online"),
+});
+
+export const UpdateNodeSchema = z
+  .object({
+    role: z.string().regex(ROLE_SLUG_REGEX, "role must match ^[a-z0-9][a-z0-9_-]{1,31}$").optional(),
+    label: z.string().min(1).max(64).optional(),
+    status: z.enum(["online", "offline", "disabled"]).optional(),
+    project_ids: z.array(z.string().min(1).max(128)).min(1).optional(),
+  })
+  .refine(
+    (d) =>
+      d.role !== undefined ||
+      d.label !== undefined ||
+      d.status !== undefined ||
+      d.project_ids !== undefined,
+    { message: "At least one field must be provided" }
+  );

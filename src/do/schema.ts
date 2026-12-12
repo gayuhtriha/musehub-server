@@ -17,7 +17,8 @@ CREATE INDEX IF NOT EXISTS idx_projects_list ON projects(status, created_at DESC
 
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
-  role TEXT NOT NULL CHECK (role IN ('planner', 'research', 'architecture', 'qa', 'failover')),
+  role TEXT NOT NULL,
+  label TEXT,
   status TEXT NOT NULL CHECK (status IN ('online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
   protocol_version INTEGER NOT NULL DEFAULT 1,
   skill_version TEXT NOT NULL DEFAULT 'v1',
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   context_hash TEXT NOT NULL,
   allow_cache INTEGER NOT NULL DEFAULT 0,
   cache_expires_at TEXT,
-  target_role TEXT NOT NULL CHECK (target_role IN ('planner', 'research', 'architecture', 'qa', 'failover')),
+  target_role TEXT NOT NULL,
   failover_eligible INTEGER NOT NULL DEFAULT 0,
   assigned_node_id TEXT REFERENCES nodes(id),
   status TEXT NOT NULL CHECK (status IN ('queued', 'accepted', 'running', 'waiting_approval', 'completed', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
@@ -249,4 +250,14 @@ CREATE TABLE IF NOT EXISTS memory_audit_log (
   detail_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_log(target_id, created_at DESC);
 `;

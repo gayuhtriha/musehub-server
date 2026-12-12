@@ -43,7 +43,9 @@ export const NODE_ROLES = [
   "qa",
   "failover",
 ] as const;
-export type NodeRole = (typeof NODE_ROLES)[number];
+export type NodeRole = string;
+export const ROLE_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+export const NODE_ID_REGEX = /^[A-Za-z0-9_-]{2,32}$/;
 
 export const NODE_STATUSES = [
   "online",

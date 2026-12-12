@@ -19,6 +19,7 @@ export type AuthPrincipal =
       nodeId: string;
       role: NodeRole;
       prefix: string;
+      disabled?: boolean;
     }
   | {
       kind: "operator";

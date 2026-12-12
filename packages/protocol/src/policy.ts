@@ -135,9 +135,10 @@ export function inspectPayloadForSecrets(fields: Record<string, string>): Policy
 
 export function validateSharedSkillSanitization(
   text: string,
-  projectNames: string[] = []
+  projectNames: string[] = [],
+  nodeIds: string[] = []
 ): { ok: boolean; reason?: string } {
-  const internalIdMatch = /\b((?:prj|tsk|art|mem)_[a-z0-9_-]+|ctr-0[1-5])\b/i.exec(text);
+  const internalIdMatch = /\b((?:prj|tsk|art|mem)_[a-z0-9_-]+|ctr-\d+)\b/i.exec(text);
   if (internalIdMatch) {
     return {
       ok: false,
@@ -145,6 +146,18 @@ export function validateSharedSkillSanitization(
     };
   }
   const lower = text.toLowerCase();
+  for (const nid of nodeIds) {
+    const cleanId = nid.trim().toLowerCase();
+    if (cleanId.length >= 2) {
+      const escaped = cleanId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${escaped}\\b`, "i").test(text)) {
+        return {
+          ok: false,
+          reason: `shared_skill tidak boleh menyebut ID node (${nid})`,
+        };
+      }
+    }
+  }
   for (const name of projectNames) {
     const clean = name.trim().toLowerCase();
     if (clean.length >= 4 && lower.includes(clean)) {

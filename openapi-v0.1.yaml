@@ -53,7 +53,7 @@ components:
         project_id: { type: string }
         parent_task_id: { type: [string, "null"] }
         idempotency_key: { type: string }
-        target_role: { type: string, enum: [planner, research, architecture, qa, failover] }
+        target_role: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{1,31}$" }
         objective: { type: string }
         context: { type: object, additionalProperties: true }
         acceptance: { type: array, items: { type: string } }
@@ -88,6 +88,54 @@ paths:
         "200": { description: Already seeded or seeded }
         "201": { description: Seeded }
         "401": { description: Unauthorized }
+
+  /v1/admin/nodes:
+    post:
+      summary: Register a new worker or planner node dynamically (Operator only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node_id, role]
+              properties:
+                node_id: { type: string, pattern: "^[A-Za-z0-9_-]{2,32}$" }
+                role: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{1,31}$" }
+                label: { type: string }
+                project_ids:
+                  type: array
+                  items: { type: string }
+                status: { type: string, enum: [online, idle, offline, disabled], default: online }
+      responses:
+        "201": { description: Node registered with one-time api_key }
+        "403": { description: Operator auth required }
+        "409": { description: Node already exists }
+  /v1/admin/nodes/{nodeId}:
+    patch:
+      summary: Update node role, label, status, or project assignments (Operator only)
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{1,31}$" }
+                label: { type: string }
+                status: { type: string, enum: [online, offline, disabled] }
+                project_ids:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200": { description: Updated node metadata }
+        "403": { description: Operator auth required }
+        "404": { description: Node not found }
   /v1/admin/nodes/{nodeId}/rotate-key:
     post:
       summary: Rotate a node API key (Operator only)

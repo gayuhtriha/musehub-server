@@ -32,6 +32,23 @@ export interface DoHttpResult {
 }
 
 const LEASE_GRACE_SECS = 60;
+
+function defaultLabelForRole(role: string): string {
+  const map: Record<string, string> = {
+    planner: "Planner",
+    research: "Research",
+    architecture: "Architecture",
+    qa: "Validator QA",
+    failover: "Failover",
+  };
+  if (map[role]) return map[role]!;
+  return role
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
 const ALARM_BATCH_LIMIT = 25;
 const METRICS_FLUSH_EVENT_THRESHOLD = 100;
 const METRICS_FLUSH_INTERVAL_MS = 60_000;
@@ -47,12 +64,133 @@ export class ControlPlaneDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(CONTROL_PLANE_SCHEMA_SQL);
+      this.migrateSchemaSync();
       this.ensureDefaultWakeEpochsSync();
       this.ctx.storage.transactionSync(() => {
         this.reconcileOverdueItemsSync();
         this.recomputeNextAlarmSync();
       });
     });
+  }
+
+
+  private migrateSchemaSync(): void {
+    const nodesMeta = this.sql
+      .exec<{ sql: string }>(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes' LIMIT 1`)
+      .toArray()[0];
+    const nodesCols = this.sql
+      .exec<{ name: string }>(`PRAGMA table_info(nodes)`)
+      .toArray()
+      .map((c) => c.name);
+    const tasksMeta = this.sql
+      .exec<{ sql: string }>(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks' LIMIT 1`)
+      .toArray()[0];
+
+    const needsNodesMigration =
+      (nodesMeta?.sql?.includes("CHECK (role IN") ?? false) || !nodesCols.includes("label");
+    const needsTasksMigration = tasksMeta?.sql?.includes("CHECK (target_role IN") ?? false;
+
+    if (needsNodesMigration || needsTasksMigration) {
+      this.sql.exec(`PRAGMA foreign_keys = OFF`);
+      try {
+        this.ctx.storage.transactionSync(() => {
+          if (needsNodesMigration) {
+            const hasLabel = nodesCols.includes("label");
+            this.sql.exec(`
+              CREATE TABLE nodes_new (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                label TEXT,
+                status TEXT NOT NULL CHECK (status IN ('online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
+                protocol_version INTEGER NOT NULL DEFAULT 1,
+                skill_version TEXT NOT NULL DEFAULT 'v1',
+                quota_state TEXT NOT NULL DEFAULT 'ok',
+                api_key_hash TEXT NOT NULL,
+                api_key_prefix TEXT NOT NULL,
+                key_rotated_at TEXT,
+                last_seen_at TEXT,
+                cooldown_until TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              );
+            `);
+            if (hasLabel) {
+              this.sql.exec(`INSERT INTO nodes_new SELECT id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at FROM nodes;`);
+            } else {
+              this.sql.exec(`
+                INSERT INTO nodes_new (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at)
+                SELECT id, role,
+                  CASE role
+                    WHEN 'planner' THEN 'Planner'
+                    WHEN 'research' THEN 'Research'
+                    WHEN 'architecture' THEN 'Architecture'
+                    WHEN 'qa' THEN 'Validator QA'
+                    WHEN 'failover' THEN 'Failover'
+                    ELSE role
+                  END,
+                  status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at
+                FROM nodes;
+              `);
+            }
+            this.sql.exec(`DROP TABLE nodes;`);
+            this.sql.exec(`ALTER TABLE nodes_new RENAME TO nodes;`);
+          }
+
+          if (needsTasksMigration) {
+            this.sql.exec(`
+              CREATE TABLE tasks_new (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                idempotency_key TEXT UNIQUE,
+                protocol_version INTEGER NOT NULL DEFAULT 1,
+                context_hash TEXT NOT NULL,
+                allow_cache INTEGER NOT NULL DEFAULT 0,
+                cache_expires_at TEXT,
+                target_role TEXT NOT NULL,
+                failover_eligible INTEGER NOT NULL DEFAULT 0,
+                assigned_node_id TEXT REFERENCES nodes(id),
+                status TEXT NOT NULL CHECK (status IN ('queued', 'accepted', 'running', 'waiting_approval', 'completed', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
+                side_effect_risk TEXT NOT NULL CHECK (side_effect_risk IN ('none', 'external_read', 'external_write', 'irreversible')),
+                priority INTEGER NOT NULL DEFAULT 50,
+                objective TEXT NOT NULL,
+                context_json TEXT NOT NULL DEFAULT '{}',
+                acceptance_json TEXT NOT NULL DEFAULT '[]',
+                constraints_json TEXT NOT NULL DEFAULT '[]',
+                output_limit_words INTEGER NOT NULL DEFAULT 800,
+                token_budget INTEGER NOT NULL DEFAULT 0,
+                reserved_tokens INTEGER NOT NULL DEFAULT 0,
+                token_used INTEGER NOT NULL DEFAULT 0,
+                lease_duration_secs INTEGER NOT NULL DEFAULT 900,
+                max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
+                started_at TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                fencing_token INTEGER NOT NULL DEFAULT 0,
+                lease_token_hash TEXT,
+                lease_expires_at TEXT,
+                result_hash TEXT,
+                result_json TEXT,
+                available_at TEXT NOT NULL,
+                deadline_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              );
+            `);
+            this.sql.exec(`INSERT INTO tasks_new SELECT * FROM tasks;`);
+            this.sql.exec(`DROP TABLE tasks;`);
+            this.sql.exec(`ALTER TABLE tasks_new RENAME TO tasks;`);
+            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(status, target_role, failover_eligible, available_at, priority DESC, created_at);`);
+            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_project_list ON tasks(project_id, status, created_at DESC, id DESC);`);
+            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cursor_list ON tasks(status, created_at DESC, id DESC);`);
+            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_active_node ON tasks(assigned_node_id, status, lease_expires_at);`);
+            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cache_lookup ON tasks(project_id, context_hash, status, cache_expires_at);`);
+          }
+        });
+      } finally {
+        this.sql.exec(`PRAGMA foreign_keys = ON`);
+      }
+    }
   }
 
   private ensureDefaultWakeEpochsSync(): void {
@@ -457,13 +595,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { kind: "operator", operatorId: op.id, prefix: op.api_key_prefix } as AuthPrincipal;
       }
       const node = this.sql
-        .exec<{ id: string; role: NodeRole; api_key_prefix: string }>(
-          `SELECT id, role, api_key_prefix FROM nodes WHERE api_key_hash = ? AND status != 'disabled' LIMIT 1`,
+        .exec<{ id: string; role: NodeRole; status: string; api_key_prefix: string }>(
+          `SELECT id, role, status, api_key_prefix FROM nodes WHERE api_key_hash = ? LIMIT 1`,
           keyHash
         )
         .toArray()[0];
       if (node) {
-        return { kind: "node", nodeId: node.id, role: node.role, prefix: node.api_key_prefix } as AuthPrincipal;
+        return {
+          kind: "node",
+          nodeId: node.id,
+          role: node.role,
+          prefix: node.api_key_prefix,
+          disabled: node.status === "disabled",
+        } as AuthPrincipal;
       }
       return null;
     });
@@ -514,10 +658,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
       ];
       for (const [id, role, k] of seeds) {
         this.sql.exec(
-          `INSERT INTO nodes (id, role, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, created_at, updated_at)
-           VALUES (?, ?, 'idle', 1, 'v1', 'ok', ?, ?, ?, ?)`,
+          `INSERT INTO nodes (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, created_at, updated_at)
+           VALUES (?, ?, ?, 'idle', 1, 'v1', 'ok', ?, ?, ?, ?)`,
           id,
           role,
+          defaultLabelForRole(role),
           k.keyHash,
           k.prefix,
           nowIso,
@@ -541,6 +686,184 @@ export class ControlPlaneDO extends DurableObject<Env> {
             "CTR-02": { role: "research", api_key: kCtr02.rawKey },
             "CTR-05": { role: "failover", api_key: kCtr05.rawKey },
           },
+        },
+      };
+    });
+  }
+
+
+  async createNode(
+    operatorId: string,
+    input: {
+      node_id: string;
+      role: string;
+      label?: string;
+      project_ids?: string[];
+      status: "online" | "idle" | "offline" | "disabled";
+    }
+  ): Promise<DoHttpResult> {
+    const newKey = await generateApiKey("node");
+    return this.ctx.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<{ id: string }>(`SELECT id FROM nodes WHERE id = ? LIMIT 1`, input.node_id)
+        .toArray()[0];
+      if (existing) {
+        return { status: 409, body: { error: "NODE_ALREADY_EXISTS", node_id: input.node_id } };
+      }
+
+      const projectIds = input.project_ids && input.project_ids.length > 0 ? Array.from(new Set(input.project_ids)) : ["prj_mvp_01"];
+      for (const pid of projectIds) {
+        const proj = this.sql.exec<{ id: string }>(`SELECT id FROM projects WHERE id = ? LIMIT 1`, pid).toArray()[0];
+        if (!proj) {
+          return { status: 404, body: { error: "PROJECT_NOT_FOUND", project_id: pid } };
+        }
+      }
+
+      const nowIso = nowRfc3339();
+      const label = input.label?.trim() || defaultLabelForRole(input.role);
+
+      this.sql.exec(
+        `INSERT INTO nodes (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 'v1', 'ok', ?, ?, ?, ?)`,
+        input.node_id,
+        input.role,
+        label,
+        input.status,
+        newKey.keyHash,
+        newKey.prefix,
+        nowIso,
+        nowIso
+      );
+
+      for (const pid of projectIds) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO project_nodes (project_id, node_id, created_at) VALUES (?, ?, ?)`,
+          pid,
+          input.node_id,
+          nowIso
+        );
+      }
+
+      this.sql.exec(
+        `INSERT OR IGNORE INTO wake_epochs (role, epoch, updated_at) VALUES (?, 1, ?)`,
+        input.role,
+        nowIso
+      );
+      this.sql.exec(
+        `INSERT INTO admin_audit_log (id, actor_id, action, target_id, detail_json, created_at)
+         VALUES (?, ?, 'node_created', ?, ?, ?)`,
+        uid("aud"),
+        operatorId,
+        input.node_id,
+        JSON.stringify({ role: input.role, label, status: input.status, project_ids: projectIds }),
+        nowIso
+      );
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+
+      return {
+        status: 201,
+        body: {
+          node_id: input.node_id,
+          role: input.role,
+          label,
+          status: input.status,
+          project_ids: projectIds,
+          api_key: newKey.rawKey,
+        },
+      };
+    });
+  }
+
+  async updateNode(
+    nodeId: string,
+    operatorId: string,
+    input: {
+      role?: string;
+      label?: string;
+      status?: "online" | "offline" | "disabled";
+      project_ids?: string[];
+    }
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const node = this.sql
+        .exec<{ id: string; role: string; label: string | null; status: string }>(
+          `SELECT id, role, label, status FROM nodes WHERE id = ? LIMIT 1`,
+          nodeId
+        )
+        .toArray()[0];
+      if (!node) {
+        return { status: 404, body: { error: "NODE_NOT_FOUND", node_id: nodeId } };
+      }
+
+      const nowIso = nowRfc3339();
+      let finalProjectIds: string[] = [];
+
+      if (input.project_ids !== undefined) {
+        const deduped = Array.from(new Set(input.project_ids));
+        for (const pid of deduped) {
+          const proj = this.sql.exec<{ id: string }>(`SELECT id FROM projects WHERE id = ? LIMIT 1`, pid).toArray()[0];
+          if (!proj) {
+            return { status: 404, body: { error: "PROJECT_NOT_FOUND", project_id: pid } };
+          }
+        }
+        this.sql.exec(`DELETE FROM project_nodes WHERE node_id = ?`, nodeId);
+        for (const pid of deduped) {
+          this.sql.exec(
+            `INSERT INTO project_nodes (project_id, node_id, created_at) VALUES (?, ?, ?)`,
+            pid,
+            nodeId,
+            nowIso
+          );
+        }
+        finalProjectIds = deduped;
+      } else {
+        finalProjectIds = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM project_nodes WHERE node_id = ? ORDER BY project_id ASC`, nodeId)
+          .toArray()
+          .map((r) => r.project_id);
+      }
+
+      const nextRole = input.role ?? node.role;
+      const nextLabel = input.label !== undefined ? input.label.trim() : (node.label ?? defaultLabelForRole(nextRole));
+      const nextStatus = input.status ?? node.status;
+
+      this.sql.exec(
+        `UPDATE nodes SET role = ?, label = ?, status = ?, updated_at = ? WHERE id = ?`,
+        nextRole,
+        nextLabel,
+        nextStatus,
+        nowIso,
+        nodeId
+      );
+
+      if (input.role) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO wake_epochs (role, epoch, updated_at) VALUES (?, 1, ?)`,
+          nextRole,
+          nowIso
+        );
+      }
+
+      this.sql.exec(
+        `INSERT INTO admin_audit_log (id, actor_id, action, target_id, detail_json, created_at)
+         VALUES (?, ?, 'node_updated', ?, ?, ?)`,
+        uid("aud"),
+        operatorId,
+        nodeId,
+        JSON.stringify({ role: nextRole, label: nextLabel, status: nextStatus, project_ids: finalProjectIds }),
+        nowIso
+      );
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+
+      return {
+        status: 200,
+        body: {
+          node_id: nodeId,
+          role: nextRole,
+          label: nextLabel,
+          status: nextStatus,
+          project_ids: finalProjectIds,
+          updated_at: nowIso,
         },
       };
     });
@@ -884,13 +1207,16 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const nowMs = parseRfc3339Ms(nowIso);
 
       const node = this.sql
-        .exec<{ id: string; role: NodeRole; cooldown_until: string | null }>(
-          `SELECT id, role, cooldown_until FROM nodes WHERE id = ? LIMIT 1`,
+        .exec<{ id: string; role: NodeRole; status: string; cooldown_until: string | null }>(
+          `SELECT id, role, status, cooldown_until FROM nodes WHERE id = ? LIMIT 1`,
           nodeId
         )
         .toArray()[0];
       if (!node) {
         return { status: 404, body: { error: "NODE_NOT_FOUND" } };
+      }
+      if (node.status === "disabled") {
+        return { status: 403, body: { error: "NODE_DISABLED" } };
       }
 
       this.sql.exec(`UPDATE nodes SET last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
@@ -1051,6 +1377,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const hasMore = this.reconcileOverdueItemsSync();
       const nowIso = nowRfc3339();
       const nowMs = parseRfc3339Ms(nowIso);
+
+      const nodeRow = this.sql
+        .exec<{ status: string }>(`SELECT status FROM nodes WHERE id = ? LIMIT 1`, nodeId)
+        .toArray()[0];
+      if (!nodeRow || nodeRow.status === "disabled") {
+        return { status: 403, body: { error: "NODE_DISABLED" } };
+      }
 
       const task = this.sql
         .exec<{
@@ -1855,7 +2188,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const nodes = this.sql
         .exec<Record<string, SqlStorageValue>>(
-          `SELECT id, role, status, protocol_version, skill_version, quota_state, last_seen_at, cooldown_until
+          `SELECT id, role, label, status, protocol_version, skill_version, quota_state, last_seen_at, cooldown_until
            FROM nodes ORDER BY id ASC`
         )
         .toArray();
@@ -2090,8 +2423,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
           .exec<{ name: string }>(`SELECT name FROM projects`)
           .toArray()
           .map((p) => p.name);
+        const nodeIds = this.sql
+          .exec<{ id: string }>(`SELECT id FROM nodes`)
+          .toArray()
+          .map((n) => n.id);
         const combined = `${row.title}\n${row.summary_compact}\n${row.content}`;
-        const check = validateSharedSkillSanitization(combined, projNames);
+        const check = validateSharedSkillSanitization(combined, projNames, nodeIds);
         if (!check.ok) {
           return { status: 422, body: { error: "SHARED_SKILL_NOT_GENERIC", reason: check.reason } };
         }

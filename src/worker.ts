@@ -3,6 +3,7 @@ import type { ZodTypeAny, z } from "zod";
 import {
   CompleteTaskSchema,
   CreateArtifactSchema,
+  CreateNodeSchema,
   CreateTaskSchema,
   DecideApprovalSchema,
   FailTaskSchema,
@@ -14,6 +15,7 @@ import {
   MemorySearchSchema,
   MemorySupersedeSchema,
   RotateNodeKeySchema,
+  UpdateNodeSchema,
   canonicalContextHash,
   canonicalResultHash,
   inspectPayloadForSecrets,
@@ -266,6 +268,9 @@ function requireAuth(mode: "operator" | "node" | "any") {
     if (mode === "node" && principal.kind !== "node") {
       return c.json({ error: "NODE_AUTH_REQUIRED" }, 403);
     }
+    if (principal.kind === "node" && principal.disabled) {
+      return c.json({ error: "NODE_DISABLED" }, 403);
+    }
 
     c.set("principal", principal);
     await next();
@@ -309,6 +314,30 @@ app.post("/v1/admin/seed-mvp", async (c) => {
 
   const res = await getControlPlaneStub(c.env).seedMvp(options);
   return new Response(JSON.stringify(res.body), { status: res.status, headers: { "Content-Type": "application/json; charset=UTF-8" } });
+});
+
+
+// Create dynamic node (Operator only)
+app.post("/v1/admin/nodes", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const parsed = parseJsonBody(c, CreateNodeSchema);
+  if (!parsed.ok) return parsed.response;
+
+  const res = await getControlPlaneStub(c.env).createNode(principal.operatorId, parsed.data);
+  return c.json(res.body, res.status as 201);
+});
+
+// Update dynamic node (Operator only)
+app.patch("/v1/admin/nodes/:nodeId", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const parsed = parseJsonBody(c, UpdateNodeSchema);
+  if (!parsed.ok) return parsed.response;
+
+  const nodeId = (c.req.param("nodeId") ?? "");
+  const res = await getControlPlaneStub(c.env).updateNode(nodeId, principal.operatorId, parsed.data);
+  return c.json(res.body, res.status as 200);
 });
 
 // Rotate node key (Operator only)
