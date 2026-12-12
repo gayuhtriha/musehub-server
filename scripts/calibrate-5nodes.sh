@@ -157,6 +157,7 @@ st, mem_bad = req("POST", "/v1/memory/propose", key=nodes["CTR-02"]["api_key"], 
     "title": f"[CALIBRATION] [{run_id}] Sanitization probe",
     "summary_compact": "Contains CTR-03 identifier",
     "content": f"Route to CTR-03 ({run_id})",
+    "source_task_id": task_id,
     "confidence": 0.9,
 })
 assert st == 201, f"Bad memory propose failed: {st} {mem_bad}"
@@ -171,6 +172,7 @@ st, mem_ok = req("POST", "/v1/memory/propose", key=nodes["CTR-02"]["api_key"], b
     "title": f"[CALIBRATION] [{run_id}] Vectorize probe",
     "summary_compact": f"Calibration vectorize probe {run_id}",
     "content": f"Calibration probe {run_id}: social_media and qa nodes online.",
+    "source_task_id": task_id,
     "confidence": 0.95,
 })
 assert st == 201, f"Memory propose failed: {st} {mem_ok}"
@@ -185,7 +187,7 @@ st, search_res = req("POST", "/v1/memory/search", key=nodes["CTR-04"]["api_key"]
     "top_k": 5,
 })
 assert st == 200, f"Memory search failed: {st} {search_res}"
-matched_ids = [r.get("memory_id") or r.get("id") for r in search_res.get("results", [])]
+matched_ids = [r.get("memory_id") or r.get("id") for r in (search_res.get("items") or search_res.get("results") or [])]
 assert mem_ok_id in matched_ids, f"Promoted memory {mem_ok_id} not returned by search: {search_res}"
 
 # 5. Flush metrics
@@ -206,7 +208,7 @@ st, search_after = req("POST", "/v1/memory/search", key=nodes["CTR-04"]["api_key
     "top_k": 5,
 })
 assert st == 200
-after_ids = [r.get("memory_id") or r.get("id") for r in search_after.get("results", [])]
+after_ids = [r.get("memory_id") or r.get("id") for r in (search_after.get("items") or search_after.get("results") or [])]
 assert mem_ok_id not in after_ids, f"Revoked memory still surfaced in search: {after_ids}"
 
 print(json.dumps({
