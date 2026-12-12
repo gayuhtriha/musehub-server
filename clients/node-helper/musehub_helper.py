@@ -38,7 +38,9 @@ class CorruptCheckpointError(RuntimeError):
 
 
 def load_env_file_if_needed(env_path: str = "/etc/musehub/node.env") -> None:
-    if os.environ.get("MUSEHUB_API_URL") and os.environ.get("MUSEHUB_NODE_KEY"):
+    has_url = os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL")
+    has_key = os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY")
+    if has_url and has_key:
         return
     p = Path(env_path)
     if not p.is_file():
@@ -56,9 +58,9 @@ def load_env_file_if_needed(env_path: str = "/etc/musehub/node.env") -> None:
 
 def get_config() -> Tuple[str, str, str, Path]:
     load_env_file_if_needed()
-    api_url = os.environ.get("MUSEHUB_API_URL", "").rstrip("/")
-    node_id = os.environ.get("MUSEHUB_NODE_ID", "")
-    node_key = os.environ.get("MUSEHUB_NODE_KEY", "")
+    api_url = (os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL") or "").rstrip("/")
+    node_id = os.environ.get("MUSEHUB_NODE_ID", "").strip()
+    node_key = (os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY") or "").strip()
     state_dir_env = os.environ.get("MUSEHUB_STATE_DIR", "")
     if state_dir_env:
         state_dir = Path(state_dir_env)
@@ -253,13 +255,16 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
 
 def cmd_node_heartbeat(args: argparse.Namespace) -> int:
-    node_id = os.environ.get("MUSEHUB_NODE_ID", "").strip()
-    if not node_id:
-        raise RuntimeError("MUSEHUB_NODE_ID environment variable is required")
+    api_url, node_id, node_key, _ = get_config()
     body = {}
     if getattr(args, "quota_state", None):
         body["quota_state"] = args.quota_state
-    status, resp = http_json("POST", f"/v1/nodes/{node_id}/heartbeat", body=body)
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/nodes/{node_id}/heartbeat",
+        node_key=node_key,
+        body=body,
+    )
     if status != 200:
         raise RuntimeError(f"node-heartbeat failed ({status}): {resp}")
     print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))

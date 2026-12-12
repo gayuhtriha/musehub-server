@@ -127,9 +127,11 @@ assert st == 201, f"Artifact upload failed: {st} {art}"
 artifact_id = art["artifact_id"]
 
 st, art_meta = req("GET", f"/v1/artifacts/{artifact_id}", key=nodes["CTR-01"]["api_key"])
-assert st == 200 and art_meta.get("signed_download_url"), f"Artifact metadata missing signed_download_url: {st} {art_meta}"
+raw_dl_url = art_meta.get("signed_download_url") or art_meta.get("download_url")
+assert st == 200 and raw_dl_url, f"Artifact metadata missing download_url: {st} {art_meta}"
+dl_url = raw_dl_url if raw_dl_url.startswith("http") else f"{base_url}{raw_dl_url}"
 
-dl_req = urllib.request.Request(art_meta["signed_download_url"], headers={"User-Agent": ua}, method="GET")
+dl_req = urllib.request.Request(dl_url, headers={"User-Agent": ua}, method="GET")
 with urllib.request.urlopen(dl_req, timeout=30) as dl_resp:
     assert dl_resp.status == 200
     downloaded_bytes = dl_resp.read()
@@ -138,9 +140,11 @@ assert actual_sha256 == expected_sha256, f"SHA-256 mismatch: {actual_sha256} != 
 
 st, completed = req("POST", f"/v1/tasks/{task_id}/complete", key=nodes["CTR-03"]["api_key"], extra_headers={"X-Lease-Token": lease_token}, body={
     "fencing_token": fencing_token,
-    "result_summary": f"Calibration {run_id} completed",
-    "token_used": 42,
-    "artifacts": [artifact_id],
+    "actual_token_used": 42,
+    "result": {
+        "summary": f"Calibration {run_id} completed",
+        "artifacts": [artifact_id],
+    },
 })
 assert st == 200, f"Task complete failed: {st} {completed}"
 

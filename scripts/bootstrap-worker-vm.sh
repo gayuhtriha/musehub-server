@@ -119,10 +119,10 @@ echo "[2/4] Writing node environment to $ENV_FILE (chmod 0600)..."
 install -d -m 0700 "$ENV_DIR"
 umask 077
 cat << ENV_EOF > "$ENV_FILE"
-MUSEHUB_SERVER_URL=${SERVER_URL%/}
+MUSEHUB_API_URL=${SERVER_URL%/}
 MUSEHUB_NODE_ID=${NODE_ID}
-MUSEHUB_API_KEY=${MUSEHUB_API_KEY}
-MUSEHUB_CHECKPOINT_FILE=/var/lib/musehub/${NODE_ID}-checkpoint.json
+MUSEHUB_NODE_KEY=${MUSEHUB_API_KEY}
+MUSEHUB_STATE_DIR=/var/lib/musehub
 ENV_EOF
 chmod 0600 "$ENV_FILE"
 install -d -m 0700 /var/lib/musehub
