@@ -164,6 +164,10 @@ type AppVariables = {
 
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
+app.onError((err, c) => {
+  return c.json({ error: "INTERNAL_ERROR", detail: err instanceof Error ? err.message : String(err) }, 500);
+});
+
 // 1. Query-string secret guard
 app.use("*", async (c, next) => {
   const url = new URL(c.req.url);

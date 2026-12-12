@@ -90,107 +90,176 @@ export class ControlPlaneDO extends DurableObject<Env> {
       (nodesMeta?.sql?.includes("CHECK (role IN") ?? false) || !nodesCols.includes("label");
     const needsTasksMigration = tasksMeta?.sql?.includes("CHECK (target_role IN") ?? false;
 
-    if (needsNodesMigration || needsTasksMigration) {
-      this.sql.exec(`PRAGMA foreign_keys = OFF`);
-      try {
-        this.ctx.storage.transactionSync(() => {
-          if (needsNodesMigration) {
-            const hasLabel = nodesCols.includes("label");
-            this.sql.exec(`
-              CREATE TABLE nodes_new (
-                id TEXT PRIMARY KEY,
-                role TEXT NOT NULL,
-                label TEXT,
-                status TEXT NOT NULL CHECK (status IN ('online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
-                protocol_version INTEGER NOT NULL DEFAULT 1,
-                skill_version TEXT NOT NULL DEFAULT 'v1',
-                quota_state TEXT NOT NULL DEFAULT 'ok',
-                api_key_hash TEXT NOT NULL,
-                api_key_prefix TEXT NOT NULL,
-                key_rotated_at TEXT,
-                last_seen_at TEXT,
-                cooldown_until TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-              );
-            `);
-            if (hasLabel) {
-              this.sql.exec(`INSERT INTO nodes_new SELECT id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at FROM nodes;`);
-            } else {
-              this.sql.exec(`
-                INSERT INTO nodes_new (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at)
-                SELECT id, role,
-                  CASE role
-                    WHEN 'planner' THEN 'Planner'
-                    WHEN 'research' THEN 'Research'
-                    WHEN 'architecture' THEN 'Architecture'
-                    WHEN 'qa' THEN 'Validator QA'
-                    WHEN 'failover' THEN 'Failover'
-                    ELSE role
-                  END,
-                  status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at
-                FROM nodes;
-              `);
-            }
-            this.sql.exec(`DROP TABLE nodes;`);
-            this.sql.exec(`ALTER TABLE nodes_new RENAME TO nodes;`);
-          }
+    if (!needsNodesMigration && !needsTasksMigration) return;
 
-          if (needsTasksMigration) {
-            this.sql.exec(`
-              CREATE TABLE tasks_new (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-                idempotency_key TEXT UNIQUE,
-                protocol_version INTEGER NOT NULL DEFAULT 1,
-                context_hash TEXT NOT NULL,
-                allow_cache INTEGER NOT NULL DEFAULT 0,
-                cache_expires_at TEXT,
-                target_role TEXT NOT NULL,
-                failover_eligible INTEGER NOT NULL DEFAULT 0,
-                assigned_node_id TEXT REFERENCES nodes(id),
-                status TEXT NOT NULL CHECK (status IN ('queued', 'accepted', 'running', 'waiting_approval', 'completed', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
-                side_effect_risk TEXT NOT NULL CHECK (side_effect_risk IN ('none', 'external_read', 'external_write', 'irreversible')),
-                priority INTEGER NOT NULL DEFAULT 50,
-                objective TEXT NOT NULL,
-                context_json TEXT NOT NULL DEFAULT '{}',
-                acceptance_json TEXT NOT NULL DEFAULT '[]',
-                constraints_json TEXT NOT NULL DEFAULT '[]',
-                output_limit_words INTEGER NOT NULL DEFAULT 800,
-                token_budget INTEGER NOT NULL DEFAULT 0,
-                reserved_tokens INTEGER NOT NULL DEFAULT 0,
-                token_used INTEGER NOT NULL DEFAULT 0,
-                lease_duration_secs INTEGER NOT NULL DEFAULT 900,
-                max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
-                started_at TEXT,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL DEFAULT 3,
-                fencing_token INTEGER NOT NULL DEFAULT 0,
-                lease_token_hash TEXT,
-                lease_expires_at TEXT,
-                result_hash TEXT,
-                result_json TEXT,
-                available_at TEXT NOT NULL,
-                deadline_at TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-              );
-            `);
-            this.sql.exec(`INSERT INTO tasks_new SELECT * FROM tasks;`);
-            this.sql.exec(`DROP TABLE tasks;`);
-            this.sql.exec(`ALTER TABLE tasks_new RENAME TO tasks;`);
-            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(status, target_role, failover_eligible, available_at, priority DESC, created_at);`);
-            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_project_list ON tasks(project_id, status, created_at DESC, id DESC);`);
-            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cursor_list ON tasks(status, created_at DESC, id DESC);`);
-            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_active_node ON tasks(assigned_node_id, status, lease_expires_at);`);
-            this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cache_lookup ON tasks(project_id, context_hash, status, cache_expires_at);`);
-          }
-        });
-      } finally {
-        this.sql.exec(`PRAGMA foreign_keys = ON`);
+    this.ctx.storage.transactionSync(() => {
+      // Back up all dependent tables in staging tables so DROP TABLE nodes/tasks
+      // succeeds even when Cloudflare DO SQLite enforces PRAGMA foreign_keys = ON.
+      this.sql.exec(`
+        CREATE TABLE _mig_memory_audit_log AS SELECT * FROM memory_audit_log;
+        CREATE TABLE _mig_vector_sync_outbox AS SELECT * FROM vector_sync_outbox;
+        CREATE TABLE _mig_memory_feedback AS SELECT * FROM memory_feedback;
+        CREATE TABLE _mig_memory_relations AS SELECT * FROM memory_relations;
+        CREATE TABLE _mig_memory_links AS SELECT id, superseded_by_id FROM memory_entries WHERE superseded_by_id IS NOT NULL;
+        CREATE TABLE _mig_memory_entries AS SELECT * FROM memory_entries;
+        UPDATE _mig_memory_entries SET superseded_by_id = NULL;
+        CREATE TABLE _mig_approvals AS SELECT * FROM approvals;
+        CREATE TABLE _mig_artifact_blobs AS SELECT * FROM artifact_blobs;
+        CREATE TABLE _mig_artifacts AS SELECT * FROM artifacts;
+        CREATE TABLE _mig_task_events AS SELECT * FROM task_events;
+        CREATE TABLE _mig_node_routine_metrics AS SELECT * FROM node_routine_metrics;
+        CREATE TABLE _mig_project_nodes AS SELECT * FROM project_nodes;
+        CREATE TABLE _mig_tasks_links AS SELECT id, parent_task_id FROM tasks WHERE parent_task_id IS NOT NULL;
+        CREATE TABLE _mig_tasks AS SELECT * FROM tasks;
+        UPDATE _mig_tasks SET parent_task_id = NULL;
+      `);
+
+      // Clear child tables in reverse topological order
+      this.sql.exec(`
+        DELETE FROM memory_audit_log;
+        DELETE FROM vector_sync_outbox;
+        DELETE FROM memory_feedback;
+        DELETE FROM memory_relations;
+        UPDATE memory_entries SET superseded_by_id = NULL;
+        DELETE FROM memory_entries;
+        DELETE FROM approvals;
+        DELETE FROM artifact_blobs;
+        DELETE FROM artifacts;
+        DELETE FROM task_events;
+        DELETE FROM node_routine_metrics;
+        DELETE FROM project_nodes;
+        UPDATE tasks SET parent_task_id = NULL;
+        DELETE FROM tasks;
+      `);
+
+      if (needsNodesMigration) {
+        const hasLabel = nodesCols.includes("label");
+        this.sql.exec(`
+          CREATE TABLE nodes_new (
+            id TEXT PRIMARY KEY,
+            role TEXT NOT NULL,
+            label TEXT,
+            status TEXT NOT NULL CHECK (status IN ('online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
+            protocol_version INTEGER NOT NULL DEFAULT 1,
+            skill_version TEXT NOT NULL DEFAULT 'v1',
+            quota_state TEXT NOT NULL DEFAULT 'ok',
+            api_key_hash TEXT NOT NULL,
+            api_key_prefix TEXT NOT NULL,
+            key_rotated_at TEXT,
+            last_seen_at TEXT,
+            cooldown_until TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+        `);
+        if (hasLabel) {
+          this.sql.exec(`INSERT INTO nodes_new SELECT id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at FROM nodes;`);
+        } else {
+          this.sql.exec(`
+            INSERT INTO nodes_new (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at)
+            SELECT id, role,
+              CASE role
+                WHEN 'planner' THEN 'Planner'
+                WHEN 'research' THEN 'Research'
+                WHEN 'architecture' THEN 'Architecture'
+                WHEN 'qa' THEN 'Validator QA'
+                WHEN 'failover' THEN 'Failover'
+                ELSE role
+              END,
+              status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at
+            FROM nodes;
+          `);
+        }
+        this.sql.exec(`DROP TABLE nodes;`);
+        this.sql.exec(`ALTER TABLE nodes_new RENAME TO nodes;`);
       }
-    }
+
+      if (needsTasksMigration) {
+        this.sql.exec(`
+          CREATE TABLE tasks_new (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            idempotency_key TEXT UNIQUE,
+            protocol_version INTEGER NOT NULL DEFAULT 1,
+            context_hash TEXT NOT NULL,
+            allow_cache INTEGER NOT NULL DEFAULT 0,
+            cache_expires_at TEXT,
+            target_role TEXT NOT NULL,
+            failover_eligible INTEGER NOT NULL DEFAULT 0,
+            assigned_node_id TEXT REFERENCES nodes(id),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'accepted', 'running', 'waiting_approval', 'completed', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
+            side_effect_risk TEXT NOT NULL CHECK (side_effect_risk IN ('none', 'external_read', 'external_write', 'irreversible')),
+            priority INTEGER NOT NULL DEFAULT 50,
+            objective TEXT NOT NULL,
+            context_json TEXT NOT NULL DEFAULT '{}',
+            acceptance_json TEXT NOT NULL DEFAULT '[]',
+            constraints_json TEXT NOT NULL DEFAULT '[]',
+            output_limit_words INTEGER NOT NULL DEFAULT 800,
+            token_budget INTEGER NOT NULL DEFAULT 0,
+            reserved_tokens INTEGER NOT NULL DEFAULT 0,
+            token_used INTEGER NOT NULL DEFAULT 0,
+            lease_duration_secs INTEGER NOT NULL DEFAULT 900,
+            max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
+            started_at TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            fencing_token INTEGER NOT NULL DEFAULT 0,
+            lease_token_hash TEXT,
+            lease_expires_at TEXT,
+            result_hash TEXT,
+            result_json TEXT,
+            available_at TEXT NOT NULL,
+            deadline_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+        `);
+        this.sql.exec(`DROP TABLE tasks;`);
+        this.sql.exec(`ALTER TABLE tasks_new RENAME TO tasks;`);
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(status, target_role, failover_eligible, available_at, priority DESC, created_at);`);
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_project_list ON tasks(project_id, status, created_at DESC, id DESC);`);
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cursor_list ON tasks(status, created_at DESC, id DESC);`);
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_active_node ON tasks(assigned_node_id, status, lease_expires_at);`);
+        this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_cache_lookup ON tasks(project_id, context_hash, status, cache_expires_at);`);
+      }
+
+      // Restore all backed-up data in topological parent-first order
+      this.sql.exec(`
+        INSERT INTO project_nodes SELECT * FROM _mig_project_nodes;
+        INSERT INTO node_routine_metrics SELECT * FROM _mig_node_routine_metrics;
+        INSERT INTO tasks SELECT * FROM _mig_tasks;
+        UPDATE tasks SET parent_task_id = (SELECT parent_task_id FROM _mig_tasks_links WHERE _mig_tasks_links.id = tasks.id) WHERE id IN (SELECT id FROM _mig_tasks_links);
+        INSERT INTO task_events SELECT * FROM _mig_task_events;
+        INSERT INTO artifacts SELECT * FROM _mig_artifacts;
+        INSERT INTO artifact_blobs SELECT * FROM _mig_artifact_blobs;
+        INSERT INTO approvals SELECT * FROM _mig_approvals;
+        INSERT INTO memory_entries SELECT * FROM _mig_memory_entries;
+        UPDATE memory_entries SET superseded_by_id = (SELECT superseded_by_id FROM _mig_memory_links WHERE _mig_memory_links.id = memory_entries.id) WHERE id IN (SELECT id FROM _mig_memory_links);
+        INSERT INTO memory_relations SELECT * FROM _mig_memory_relations;
+        INSERT INTO memory_feedback SELECT * FROM _mig_memory_feedback;
+        INSERT INTO vector_sync_outbox SELECT * FROM _mig_vector_sync_outbox;
+        INSERT INTO memory_audit_log SELECT * FROM _mig_memory_audit_log;
+      `);
+
+      // Clean up staging tables
+      this.sql.exec(`
+        DROP TABLE _mig_memory_audit_log;
+        DROP TABLE _mig_vector_sync_outbox;
+        DROP TABLE _mig_memory_feedback;
+        DROP TABLE _mig_memory_relations;
+        DROP TABLE _mig_memory_links;
+        DROP TABLE _mig_memory_entries;
+        DROP TABLE _mig_approvals;
+        DROP TABLE _mig_artifact_blobs;
+        DROP TABLE _mig_artifacts;
+        DROP TABLE _mig_task_events;
+        DROP TABLE _mig_node_routine_metrics;
+        DROP TABLE _mig_project_nodes;
+        DROP TABLE _mig_tasks_links;
+        DROP TABLE _mig_tasks;
+      `);
+    });
   }
 
   private ensureDefaultWakeEpochsSync(): void {

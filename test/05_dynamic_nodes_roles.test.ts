@@ -146,11 +146,16 @@ describe("05 - Dynamic Nodes, Flexible Roles, Migration & Disabled Guard", () =>
   });
 
   it("Test 41: Legacy SQLite schema with CHECK(role IN ...) migrates safely without losing data", async () => {
-    await seedMvp();
+    const { operatorKey, projectId } = await seedMvp();
+    await api("/v1/tasks", {
+      method: "POST",
+      key: operatorKey,
+      body: { project_id: projectId, target_role: "research", objective: "Pre-migration task" },
+    });
     const id = env.CONTROL_PLANE.idFromName("global-control-plane-v1");
     const stub = env.CONTROL_PLANE.get(id);
     await (runInDurableObject as any)(stub, async (instance: any, state: any) => {
-      // Simulate legacy nodes table with CHECK constraint and no label column
+      // Simulate legacy nodes and tasks tables with CHECK constraints and no label column
       state.storage.sql.exec(`PRAGMA foreign_keys = OFF`);
       state.storage.sql.exec(`
         CREATE TABLE nodes_legacy (
@@ -174,6 +179,49 @@ describe("05 - Dynamic Nodes, Flexible Roles, Migration & Disabled Guard", () =>
       `);
       state.storage.sql.exec(`DROP TABLE nodes;`);
       state.storage.sql.exec(`ALTER TABLE nodes_legacy RENAME TO nodes;`);
+      state.storage.sql.exec(`
+        CREATE TABLE tasks_legacy (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          idempotency_key TEXT UNIQUE,
+          protocol_version INTEGER NOT NULL DEFAULT 1,
+          context_hash TEXT NOT NULL,
+          allow_cache INTEGER NOT NULL DEFAULT 0,
+          cache_expires_at TEXT,
+          target_role TEXT NOT NULL CHECK (target_role IN ('planner', 'research', 'architecture', 'qa', 'failover')),
+          failover_eligible INTEGER NOT NULL DEFAULT 0,
+          assigned_node_id TEXT,
+          status TEXT NOT NULL,
+          side_effect_risk TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 50,
+          objective TEXT NOT NULL,
+          context_json TEXT NOT NULL DEFAULT '{}',
+          acceptance_json TEXT NOT NULL DEFAULT '[]',
+          constraints_json TEXT NOT NULL DEFAULT '[]',
+          output_limit_words INTEGER NOT NULL DEFAULT 800,
+          token_budget INTEGER NOT NULL DEFAULT 0,
+          reserved_tokens INTEGER NOT NULL DEFAULT 0,
+          token_used INTEGER NOT NULL DEFAULT 0,
+          lease_duration_secs INTEGER NOT NULL DEFAULT 900,
+          max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
+          started_at TEXT,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          fencing_token INTEGER NOT NULL DEFAULT 0,
+          lease_token_hash TEXT,
+          lease_expires_at TEXT,
+          result_hash TEXT,
+          result_json TEXT,
+          available_at TEXT NOT NULL,
+          deadline_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      state.storage.sql.exec(`INSERT INTO tasks_legacy SELECT * FROM tasks;`);
+      state.storage.sql.exec(`DROP TABLE tasks;`);
+      state.storage.sql.exec(`ALTER TABLE tasks_legacy RENAME TO tasks;`);
       state.storage.sql.exec(`PRAGMA foreign_keys = ON`);
 
       // Run migration twice to verify idempotency
