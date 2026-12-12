@@ -251,6 +251,20 @@ def cmd_claim(args: argparse.Namespace) -> int:
         store.close()
 
 
+
+def cmd_node_heartbeat(args: argparse.Namespace) -> int:
+    node_id = os.environ.get("MUSEHUB_NODE_ID", "").strip()
+    if not node_id:
+        raise RuntimeError("MUSEHUB_NODE_ID environment variable is required")
+    body = {}
+    if getattr(args, "quota_state", None):
+        body["quota_state"] = args.quota_state
+    status, resp = http_json("POST", f"/v1/nodes/{node_id}/heartbeat", body=body)
+    if status != 200:
+        raise RuntimeError(f"node-heartbeat failed ({status}): {resp}")
+    print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+    return 0
+
 def cmd_heartbeat(args: argparse.Namespace) -> int:
     api_url, node_id, node_key, state_dir = get_config()
     store = CheckpointStore(state_dir, node_id)
@@ -481,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("claim", help="Reconcile pending submission and claim next task")
 
+    nhb = sub.add_parser("node-heartbeat", help="Send node liveness heartbeat without claiming tasks")
+    nhb.add_argument("--quota-state", choices=["ok", "low", "cooldown"])
     hb = sub.add_parser("heartbeat", help="Extend active task lease")
     hb.add_argument("--extend-secs", type=int, default=900)
     hb.add_argument("--note", default=None)
@@ -537,6 +553,7 @@ def main() -> int:
     args = parser.parse_args()
     dispatch = {
         "claim": cmd_claim,
+        "node-heartbeat": cmd_node_heartbeat,
         "heartbeat": cmd_heartbeat,
         "complete": cmd_complete,
         "fail": cmd_fail,

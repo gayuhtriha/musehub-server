@@ -8,6 +8,7 @@ import {
   DecideApprovalSchema,
   FailTaskSchema,
   HeartbeatSchema,
+  NodeHeartbeatSchema,
   MemoryFeedbackSchema,
   MemoryPromoteSchema,
   MemoryProposeSchema,
@@ -420,6 +421,31 @@ app.get("/v1/tasks/:taskId", requireAuth("any"), async (c) => {
 });
 
 // Atomic claim task (Node only)
+app.post("/v1/nodes/:nodeId/heartbeat", requireAuth("node"), async (c) => {
+  const principal = c.get("principal");
+  const nodeId = c.req.param("nodeId");
+  if (principal.kind !== "node" || principal.nodeId !== nodeId) {
+    return c.json({ error: "NODE_IDENTITY_MISMATCH" }, 403);
+  }
+  const rawText = await c.req.text();
+  let body: Record<string, any> = {};
+  if (rawText.trim().length > 0) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      return c.json({ error: "INVALID_JSON" }, 400);
+    }
+    const parsed = NodeHeartbeatSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return c.json({ error: "VALIDATION_ERROR", issues: parsed.error.issues }, 400);
+    }
+    body = parsed.data ?? {};
+  }
+  const res = await getControlPlaneStub(c.env).heartbeatNode(nodeId, body);
+  return c.json(res.body, res.status as any);
+});
+
 app.post("/v1/nodes/:nodeId/claim", requireAuth("node"), async (c) => {
   const principal = c.get("principal");
   if (principal.kind !== "node") return c.json({ error: "NODE_AUTH_REQUIRED" }, 403);

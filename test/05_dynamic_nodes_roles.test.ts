@@ -233,4 +233,40 @@ describe("05 - Dynamic Nodes, Flexible Roles, Migration & Disabled Guard", () =>
       expect(rows.some((r: any) => r.id === "CTR-01" && r.label === "Planner")).toBe(true);
     });
   });
+
+  it("Test 42: Node heartbeat updates last_heartbeat_at and separates admin status from liveness", async () => {
+    const { operatorKey, researchKey, plannerKey } = await seedMvp();
+
+    // Before heartbeat, nodes have admin status 'active' and liveness 'offline'
+    const sumBefore = (await (await api("/v1/dashboard/summary", { key: operatorKey })).json()) as any;
+    const ctr02Before = sumBefore.nodes.find((n: any) => n.id === "CTR-02");
+    expect(ctr02Before.status).toBe("active");
+    expect(ctr02Before.liveness).toBe("offline");
+
+    // Identity mismatch rejected with 403
+    const mismatch = await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: plannerKey,
+      body: {},
+    });
+    expect(mismatch.status).toBe(403);
+
+    // Valid node heartbeat updates last_heartbeat_at and sets liveness 'online'
+    const hb = await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: researchKey,
+      body: { quota_state: "ok" },
+    });
+    expect(hb.status).toBe(200);
+    const hbJson = (await hb.json()) as any;
+    expect(hbJson.status).toBe("active");
+    expect(hbJson.liveness).toBe("online");
+    expect(typeof hbJson.last_heartbeat_at).toBe("string");
+
+    const sumAfter = (await (await api("/v1/dashboard/summary", { key: operatorKey })).json()) as any;
+    const ctr02After = sumAfter.nodes.find((n: any) => n.id === "CTR-02");
+    expect(ctr02After.status).toBe("active");
+    expect(ctr02After.liveness).toBe("online");
+    expect(ctr02After.last_heartbeat_at).toBe(hbJson.last_heartbeat_at);
+  });
 });

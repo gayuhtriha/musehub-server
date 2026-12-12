@@ -128,14 +128,14 @@ export const CreateNodeSchema = z.object({
   role: z.string().regex(ROLE_SLUG_REGEX, "role must match ^[a-z0-9][a-z0-9_-]{1,31}$"),
   label: z.string().min(1).max(64).optional(),
   project_ids: z.array(z.string().min(1).max(128)).min(1).optional(),
-  status: z.enum(["online", "idle", "offline", "disabled"]).optional().default("online"),
+  status: z.enum(["active", "online", "idle", "offline", "disabled"]).optional().default("active"),
 });
 
 export const UpdateNodeSchema = z
   .object({
     role: z.string().regex(ROLE_SLUG_REGEX, "role must match ^[a-z0-9][a-z0-9_-]{1,31}$").optional(),
     label: z.string().min(1).max(64).optional(),
-    status: z.enum(["online", "offline", "disabled"]).optional(),
+    status: z.enum(["active", "online", "offline", "disabled", "cooldown"]).optional(),
     project_ids: z.array(z.string().min(1).max(128)).min(1).optional(),
   })
   .refine(
@@ -146,3 +146,9 @@ export const UpdateNodeSchema = z
       d.project_ids !== undefined,
     { message: "At least one field must be provided" }
   );
+
+export const NodeHeartbeatSchema = z.object({
+  protocol_version: z.number().int().min(1).max(10).optional(),
+  skill_version: z.string().min(1).max(32).optional(),
+  quota_state: z.enum(["ok", "low", "cooldown"]).optional(),
+}).optional().default({});

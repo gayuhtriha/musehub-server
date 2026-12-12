@@ -32,6 +32,35 @@ export interface DoHttpResult {
 }
 
 const LEASE_GRACE_SECS = 60;
+const HEARTBEAT_ONLINE_TTL_SECS = 180;
+const HEARTBEAT_STALE_TTL_SECS = 900;
+
+function normalizeAdminStatus(
+  rawStatus: string,
+  cooldownUntil: string | null | undefined,
+  nowIso: string
+): "active" | "disabled" | "cooldown" {
+  if (rawStatus === "disabled") return "disabled";
+  if (rawStatus === "cooldown") {
+    if (!cooldownUntil || cooldownUntil > nowIso) return "cooldown";
+  } else if (cooldownUntil && cooldownUntil > nowIso) {
+    return "cooldown";
+  }
+  return "active";
+}
+
+function computeNodeLiveness(
+  lastHeartbeatAt: string | null | undefined,
+  nowMs: number
+): "online" | "stale" | "offline" {
+  if (!lastHeartbeatAt) return "offline";
+  const hbMs = parseRfc3339Ms(lastHeartbeatAt);
+  if (!Number.isFinite(hbMs)) return "offline";
+  const ageSecs = (nowMs - hbMs) / 1000;
+  if (ageSecs <= HEARTBEAT_ONLINE_TTL_SECS) return "online";
+  if (ageSecs <= HEARTBEAT_STALE_TTL_SECS) return "stale";
+  return "offline";
+}
 
 function defaultLabelForRole(role: string): string {
   const map: Record<string, string> = {
@@ -87,7 +116,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
       .toArray()[0];
 
     const needsNodesMigration =
-      (nodesMeta?.sql?.includes("CHECK (role IN") ?? false) || !nodesCols.includes("label");
+      (nodesMeta?.sql?.includes("CHECK (role IN") ?? false) ||
+      !nodesCols.includes("label") ||
+      !nodesCols.includes("last_heartbeat_at") ||
+      !(nodesMeta?.sql?.includes("'active'") ?? false);
     const needsTasksMigration = tasksMeta?.sql?.includes("CHECK (target_role IN") ?? false;
 
     if (!needsNodesMigration && !needsTasksMigration) return;
@@ -134,42 +166,42 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       if (needsNodesMigration) {
         const hasLabel = nodesCols.includes("label");
+        const hasLastHb = nodesCols.includes("last_heartbeat_at");
         this.sql.exec(`
           CREATE TABLE nodes_new (
             id TEXT PRIMARY KEY,
             role TEXT NOT NULL,
             label TEXT,
-            status TEXT NOT NULL CHECK (status IN ('online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
+            status TEXT NOT NULL CHECK (status IN ('active', 'online', 'idle', 'busy', 'cooldown', 'offline', 'disabled')),
             protocol_version INTEGER NOT NULL DEFAULT 1,
             skill_version TEXT NOT NULL DEFAULT 'v1',
             quota_state TEXT NOT NULL DEFAULT 'ok',
             api_key_hash TEXT NOT NULL,
             api_key_prefix TEXT NOT NULL,
             key_rotated_at TEXT,
+            last_heartbeat_at TEXT,
             last_seen_at TEXT,
             cooldown_until TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
           );
         `);
-        if (hasLabel) {
-          this.sql.exec(`INSERT INTO nodes_new SELECT id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at FROM nodes;`);
-        } else {
-          this.sql.exec(`
-            INSERT INTO nodes_new (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at)
-            SELECT id, role,
-              CASE role
+        const labelExpr = hasLabel
+          ? "label"
+          : `CASE role
                 WHEN 'planner' THEN 'Planner'
                 WHEN 'research' THEN 'Research'
                 WHEN 'architecture' THEN 'Architecture'
                 WHEN 'qa' THEN 'Validator QA'
                 WHEN 'failover' THEN 'Failover'
                 ELSE role
-              END,
-              status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_seen_at, cooldown_until, created_at, updated_at
-            FROM nodes;
-          `);
-        }
+              END`;
+        const hbExpr = hasLastHb ? "last_heartbeat_at" : "last_seen_at";
+        this.sql.exec(`
+          INSERT INTO nodes_new (id, role, label, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, last_heartbeat_at, last_seen_at, cooldown_until, created_at, updated_at)
+          SELECT id, role, ${labelExpr}, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, key_rotated_at, ${hbExpr}, last_seen_at, cooldown_until, created_at, updated_at
+          FROM nodes;
+        `);
         this.sql.exec(`DROP TABLE nodes;`);
         this.sql.exec(`ALTER TABLE nodes_new RENAME TO nodes;`);
       }
@@ -768,7 +800,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       role: string;
       label?: string;
       project_ids?: string[];
-      status: "online" | "idle" | "offline" | "disabled";
+      status: "active" | "online" | "idle" | "offline" | "disabled";
     }
   ): Promise<DoHttpResult> {
     const newKey = await generateApiKey("node");
@@ -835,7 +867,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
           node_id: input.node_id,
           role: input.role,
           label,
-          status: input.status,
+          status: normalizeAdminStatus(input.status, null, nowIso),
+          liveness: "offline",
+          last_heartbeat_at: null,
           project_ids: projectIds,
           api_key: newKey.rawKey,
         },
@@ -849,7 +883,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     input: {
       role?: string;
       label?: string;
-      status?: "online" | "offline" | "disabled";
+      status?: "active" | "online" | "offline" | "disabled" | "cooldown";
       project_ids?: string[];
     }
   ): Promise<DoHttpResult> {
@@ -1288,7 +1322,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 403, body: { error: "NODE_DISABLED" } };
       }
 
-      this.sql.exec(`UPDATE nodes SET last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+      this.sql.exec(`UPDATE nodes SET last_heartbeat_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
 
       if (node.cooldown_until && parseRfc3339Ms(node.cooldown_until) > nowMs) {
         const retryAfter = Math.max(1, Math.ceil((parseRfc3339Ms(node.cooldown_until) - nowMs) / 1000));
@@ -1435,6 +1469,75 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
+  async heartbeatNode(
+    nodeId: string,
+    input: {
+      protocol_version?: number;
+      skill_version?: string;
+      quota_state?: "ok" | "low" | "cooldown";
+    } = {}
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const nowMs = Date.now();
+      const node = this.sql
+        .exec<{
+          id: string;
+          role: string;
+          label: string | null;
+          status: string;
+          protocol_version: number;
+          skill_version: string;
+          quota_state: string;
+          cooldown_until: string | null;
+        }>(
+          `SELECT id, role, label, status, protocol_version, skill_version, quota_state, cooldown_until
+           FROM nodes WHERE id = ? LIMIT 1`,
+          nodeId
+        )
+        .toArray()[0];
+
+      if (!node) {
+        return { status: 404, body: { error: "NODE_NOT_FOUND", node_id: nodeId } };
+      }
+      if (node.status === "disabled") {
+        return { status: 403, body: { error: "NODE_DISABLED", node_id: nodeId } };
+      }
+
+      const nextProto = input.protocol_version ?? node.protocol_version;
+      const nextSkill = input.skill_version ?? node.skill_version;
+      const nextQuota = input.quota_state ?? node.quota_state;
+
+      this.sql.exec(
+        `UPDATE nodes
+         SET last_heartbeat_at = ?, last_seen_at = ?, protocol_version = ?, skill_version = ?, quota_state = ?, updated_at = ?
+         WHERE id = ?`,
+        nowIso,
+        nowIso,
+        nextProto,
+        nextSkill,
+        nextQuota,
+        nowIso,
+        nodeId
+      );
+      this.bufferRoutineMetric(nodeId, "heartbeat", nowIso);
+
+      return {
+        status: 200,
+        body: {
+          node_id: node.id,
+          role: node.role,
+          label: node.label ?? defaultLabelForRole(node.role),
+          status: normalizeAdminStatus(node.status, node.cooldown_until, nowIso),
+          liveness: computeNodeLiveness(nowIso, nowMs),
+          last_heartbeat_at: nowIso,
+          heartbeat_ttl_secs: HEARTBEAT_ONLINE_TTL_SECS,
+          stale_ttl_secs: HEARTBEAT_STALE_TTL_SECS,
+        },
+      };
+    });
+  }
+
   async heartbeatTask(
     taskId: string,
     nodeId: string,
@@ -1501,7 +1604,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         taskId,
         fencingToken
       );
-      this.sql.exec(`UPDATE nodes SET last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+      this.sql.exec(`UPDATE nodes SET last_heartbeat_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
       this.bufferRoutineMetric(nodeId, "heartbeat", nowIso);
       this.recomputeNextAlarmSync(hasMore);
 
@@ -1602,7 +1705,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         task.project_id
       );
 
-      this.sql.exec(`UPDATE nodes SET status = 'idle', last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+      this.sql.exec(`UPDATE nodes SET status = 'idle', last_heartbeat_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
 
       const budgetExceeded = task.token_budget > 0 && actualTokenUsed > task.token_budget;
       insertTaskEventSync(this.sql, {
@@ -2255,12 +2358,33 @@ export class ControlPlaneDO extends DurableObject<Env> {
         )
         .toArray();
 
-      const nodes = this.sql
-        .exec<Record<string, SqlStorageValue>>(
-          `SELECT id, role, label, status, protocol_version, skill_version, quota_state, last_seen_at, cooldown_until
+      const nowMs = Date.now();
+      const rawNodes = this.sql
+        .exec<{
+          id: string;
+          role: string;
+          label: string | null;
+          status: string;
+          protocol_version: number;
+          skill_version: string;
+          quota_state: string;
+          last_heartbeat_at: string | null;
+          last_seen_at: string | null;
+          cooldown_until: string | null;
+        }>(
+          `SELECT id, role, label, status, protocol_version, skill_version, quota_state, last_heartbeat_at, last_seen_at, cooldown_until
            FROM nodes ORDER BY id ASC`
         )
         .toArray();
+      const nodes = rawNodes.map((n) => {
+        const effectiveHb = n.last_heartbeat_at ?? n.last_seen_at;
+        return {
+          ...n,
+          status: normalizeAdminStatus(n.status, n.cooldown_until, nowIso),
+          liveness: computeNodeLiveness(effectiveHb, nowMs),
+          last_heartbeat_at: effectiveHb,
+        };
+      });
 
       const epochRow = this.sql
         .exec<{ epoch: number }>(`SELECT epoch FROM wake_epochs WHERE role = '__dashboard__' LIMIT 1`)
