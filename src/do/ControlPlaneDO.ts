@@ -1,0 +1,2703 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  addSecondsRfc3339,
+  isActionableTaskEvent,
+  nowRfc3339,
+  parseRfc3339Ms,
+  redactSecrets,
+  toRfc3339Utc,
+  validateSharedSkillSanitization,
+  type NodeRole,
+} from "@musehub/protocol";
+import { generateApiKey, generateOpaqueToken, uint8ArrayToBase64 } from "../crypto.js";
+import type { AuthPrincipal, Env, RoutineMetricDelta } from "../types.js";
+import {
+  bumpWakeEpochSync,
+  computeRuntimeCapIso,
+  currentBucketHour,
+  decodeCursor,
+  encodeApprovalCursor,
+  encodeCursor,
+  ftsEscapeQuery,
+  insertTaskEventSync,
+  minIso,
+  uid,
+} from "./dbHelpers.js";
+import { CONTROL_PLANE_SCHEMA_SQL } from "./schema.js";
+
+export interface DoHttpResult {
+  status: number;
+  body: any;
+  headers?: Record<string, string>;
+}
+
+const LEASE_GRACE_SECS = 60;
+const ALARM_BATCH_LIMIT = 25;
+const METRICS_FLUSH_EVENT_THRESHOLD = 100;
+const METRICS_FLUSH_INTERVAL_MS = 60_000;
+
+export class ControlPlaneDO extends DurableObject<Env> {
+  private sql: SqlStorage;
+  private metricsBuffer = new Map<string, RoutineMetricDelta>();
+  private metricsEventCount = 0;
+  private metricsLastFlushMs = Date.now();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => {
+      this.sql.exec(CONTROL_PLANE_SCHEMA_SQL);
+      this.ensureDefaultWakeEpochsSync();
+      this.ctx.storage.transactionSync(() => {
+        this.reconcileOverdueItemsSync();
+        this.recomputeNextAlarmSync();
+      });
+    });
+  }
+
+  private ensureDefaultWakeEpochsSync(): void {
+    const nowIso = nowRfc3339();
+    for (const role of ["planner", "research", "architecture", "qa", "failover", "__dashboard__"]) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO wake_epochs (role, epoch, updated_at) VALUES (?, 1, ?)`,
+        role,
+        nowIso
+      );
+    }
+  }
+
+  private bufferRoutineMetric(
+    nodeId: string,
+    field: keyof RoutineMetricDelta,
+    nowIso: string
+  ): void {
+    const bucket = currentBucketHour(nowIso);
+    const key = `${nodeId}|${bucket}`;
+    const cur = this.metricsBuffer.get(key) ?? {
+      claim_empty: 0,
+      claim_busy: 0,
+      claim_hit: 0,
+      heartbeat: 0,
+    };
+    cur[field] += 1;
+    this.metricsBuffer.set(key, cur);
+    this.metricsEventCount += 1;
+    if (
+      this.metricsEventCount >= METRICS_FLUSH_EVENT_THRESHOLD ||
+      Date.now() - this.metricsLastFlushMs >= METRICS_FLUSH_INTERVAL_MS
+    ) {
+      this.flushRoutineMetricsSync(nowIso);
+    }
+  }
+
+  private flushRoutineMetricsSync(nowIso = nowRfc3339()): number {
+    if (this.metricsBuffer.size === 0) {
+      this.metricsLastFlushMs = Date.now();
+      this.metricsEventCount = 0;
+      return 0;
+    }
+    let flushed = 0;
+    for (const [key, delta] of this.metricsBuffer.entries()) {
+      const sep = key.indexOf("|");
+      const nodeId = key.slice(0, sep);
+      const bucketHour = key.slice(sep + 1);
+      this.sql.exec(
+        `INSERT INTO node_routine_metrics (node_id, bucket_hour, claim_empty, claim_busy, claim_hit, heartbeat, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id, bucket_hour) DO UPDATE SET
+           claim_empty = claim_empty + excluded.claim_empty,
+           claim_busy = claim_busy + excluded.claim_busy,
+           claim_hit = claim_hit + excluded.claim_hit,
+           heartbeat = heartbeat + excluded.heartbeat,
+           updated_at = excluded.updated_at`,
+        nodeId,
+        bucketHour,
+        delta.claim_empty,
+        delta.claim_busy,
+        delta.claim_hit,
+        delta.heartbeat,
+        nowIso
+      );
+      flushed += delta.claim_empty + delta.claim_busy + delta.claim_hit + delta.heartbeat;
+    }
+    this.metricsBuffer.clear();
+    this.metricsEventCount = 0;
+    this.metricsLastFlushMs = Date.now();
+    return flushed;
+  }
+
+  private reconcileOverdueItemsSync(): boolean {
+    const nowIso = nowRfc3339();
+    const nowMs = parseRfc3339Ms(nowIso);
+    const leaseCutoffIso = toRfc3339Utc(nowMs - LEASE_GRACE_SECS * 1000);
+    let processed = 0;
+    let hasMore = false;
+
+    // 1. Expired leases (lease_expires_at + 60s grace <= now)
+    const expiredLeases = this.sql
+      .exec<{
+        id: string;
+        project_id: string;
+        assigned_node_id: string | null;
+        target_role: string;
+        attempt_count: number;
+        max_attempts: number;
+        reserved_tokens: number;
+        started_at: string | null;
+        max_runtime_secs: number;
+        deadline_at: string | null;
+      }>(
+        `SELECT id, project_id, assigned_node_id, target_role, attempt_count, max_attempts, reserved_tokens, started_at, max_runtime_secs, deadline_at
+         FROM tasks
+         WHERE status IN ('accepted', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+         ORDER BY lease_expires_at ASC
+         LIMIT ?`,
+        leaseCutoffIso,
+        ALARM_BATCH_LIMIT + 1
+      )
+      .toArray();
+
+    for (const row of expiredLeases) {
+      if (processed >= ALARM_BATCH_LIMIT) {
+        hasMore = true;
+        break;
+      }
+      processed++;
+      if (row.reserved_tokens > 0) {
+        this.sql.exec(
+          `UPDATE projects SET token_reserved = MAX(0, token_reserved - ?), updated_at = ? WHERE id = ?`,
+          row.reserved_tokens,
+          nowIso,
+          row.project_id
+        );
+      }
+      const capIso = row.started_at
+        ? computeRuntimeCapIso(row.started_at, row.max_runtime_secs, row.deadline_at)
+        : row.deadline_at;
+      const runtimeExceeded = capIso ? parseRfc3339Ms(capIso) <= nowMs : false;
+      const exhaustAttempts = row.attempt_count >= row.max_attempts || runtimeExceeded;
+      const nextStatus = exhaustAttempts ? "dead_letter" : "queued";
+
+      this.sql.exec(
+        `UPDATE tasks
+         SET status = ?,
+             failover_eligible = CASE WHEN ? = 'queued' THEN 1 ELSE failover_eligible END,
+             assigned_node_id = NULL,
+             lease_token_hash = NULL,
+             lease_expires_at = NULL,
+             reserved_tokens = 0,
+             updated_at = ?
+         WHERE id = ? AND status IN ('accepted', 'running')`,
+        nextStatus,
+        nextStatus,
+        nowIso,
+        row.id
+      );
+
+      insertTaskEventSync(this.sql, {
+        taskId: row.id,
+        nodeId: row.assigned_node_id,
+        eventType: "lease_expired",
+        detail: { reason: "lease_grace_expired", next_status: nextStatus },
+        nowIso,
+      });
+      insertTaskEventSync(this.sql, {
+        taskId: row.id,
+        nodeId: row.assigned_node_id,
+        eventType: exhaustAttempts ? "dead_letter" : "failover",
+        detail: { target_role: row.target_role },
+        nowIso,
+      });
+      if (!exhaustAttempts) {
+        bumpWakeEpochSync(this.sql, row.target_role, nowIso);
+        bumpWakeEpochSync(this.sql, "failover", nowIso);
+      }
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+    }
+
+    // 2. Max runtime / deadline exceeded (even if lease was extended)
+    if (!hasMore && processed < ALARM_BATCH_LIMIT) {
+      const activeTasks = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          assigned_node_id: string | null;
+          reserved_tokens: number;
+          started_at: string | null;
+          max_runtime_secs: number;
+          deadline_at: string | null;
+        }>(
+          `SELECT id, project_id, assigned_node_id, reserved_tokens, started_at, max_runtime_secs, deadline_at
+           FROM tasks
+           WHERE status IN ('accepted', 'running')`
+        )
+        .toArray();
+      for (const t of activeTasks) {
+        const capIso = t.started_at
+          ? computeRuntimeCapIso(t.started_at, t.max_runtime_secs, t.deadline_at)
+          : t.deadline_at;
+        if (capIso && parseRfc3339Ms(capIso) <= nowMs) {
+          if (processed >= ALARM_BATCH_LIMIT) {
+            hasMore = true;
+            break;
+          }
+          processed++;
+          if (t.reserved_tokens > 0) {
+            this.sql.exec(
+              `UPDATE projects SET token_reserved = MAX(0, token_reserved - ?), updated_at = ? WHERE id = ?`,
+              t.reserved_tokens,
+              nowIso,
+              t.project_id
+            );
+          }
+          this.sql.exec(
+            `UPDATE tasks
+             SET status = 'timeout', assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, reserved_tokens = 0, updated_at = ?
+             WHERE id = ? AND status IN ('accepted', 'running')`,
+            nowIso,
+            t.id
+          );
+          insertTaskEventSync(this.sql, {
+            taskId: t.id,
+            nodeId: t.assigned_node_id,
+            eventType: "timeout",
+            detail: { cap_iso: capIso },
+            nowIso,
+          });
+          bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+        }
+      }
+    }
+
+    // 3. Expired pending approvals
+    if (!hasMore && processed < ALARM_BATCH_LIMIT) {
+      const rem = ALARM_BATCH_LIMIT - processed;
+      const expApprovals = this.sql
+        .exec<{ id: string; task_id: string }>(
+          `SELECT id, task_id FROM approvals WHERE status = 'pending' AND expires_at <= ? ORDER BY expires_at ASC LIMIT ?`,
+          nowIso,
+          rem + 1
+        )
+        .toArray();
+      for (const app of expApprovals) {
+        if (processed >= ALARM_BATCH_LIMIT) {
+          hasMore = true;
+          break;
+        }
+        processed++;
+        this.sql.exec(
+          `UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'`,
+          nowIso,
+          app.id
+        );
+        this.sql.exec(
+          `UPDATE tasks SET status = 'dead_letter', updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+          nowIso,
+          app.task_id
+        );
+        insertTaskEventSync(this.sql, {
+          taskId: app.task_id,
+          eventType: "approval_expired",
+          detail: { approval_id: app.id },
+          nowIso,
+        });
+        insertTaskEventSync(this.sql, {
+          taskId: app.task_id,
+          eventType: "dead_letter",
+          detail: { reason: "approval_expired" },
+          nowIso,
+        });
+        bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      }
+    }
+
+    // 4. Expired memory entries (candidates > 7d or active valid_until <= now)
+    if (!hasMore && processed < ALARM_BATCH_LIMIT) {
+      const rem = ALARM_BATCH_LIMIT - processed;
+      const expMem = this.sql
+        .exec<{ id: string; index_status: string }>(
+          `SELECT id, index_status FROM memory_entries
+           WHERE (status = 'candidate' AND candidate_expires_at IS NOT NULL AND candidate_expires_at <= ?)
+              OR (status = 'active' AND valid_until IS NOT NULL AND valid_until <= ?)
+           LIMIT ?`,
+          nowIso,
+          nowIso,
+          rem + 1
+        )
+        .toArray();
+      for (const m of expMem) {
+        if (processed >= ALARM_BATCH_LIMIT) {
+          hasMore = true;
+          break;
+        }
+        processed++;
+        this.sql.exec(
+          `UPDATE memory_entries SET status = 'expired', index_status = CASE WHEN index_status IN ('indexed', 'pending') THEN 'delete_pending' ELSE index_status END, updated_at = ? WHERE id = ?`,
+          nowIso,
+          m.id
+        );
+        this.sql.exec(
+          `DELETE FROM memory_fts WHERE memory_id = ?`,
+          m.id
+        );
+        if (m.index_status === "indexed" || m.index_status === "pending") {
+          this.sql.exec(
+            `INSERT INTO vector_sync_outbox (id, memory_id, operation, status, attempt_count, next_retry_at, created_at, updated_at)
+             VALUES (?, ?, 'delete', 'pending', 0, ?, ?, ?)`,
+            uid("out"),
+            m.id,
+            nowIso,
+            nowIso,
+            nowIso
+          );
+        }
+        this.sql.exec(
+          `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+           VALUES (?, ?, 'alarm', 'system', 'expired', '{}', ?)`,
+          uid("maud"),
+          m.id,
+          nowIso
+        );
+      }
+    }
+
+    if (Date.now() - this.metricsLastFlushMs >= METRICS_FLUSH_INTERVAL_MS && this.metricsBuffer.size > 0) {
+      this.flushRoutineMetricsSync(nowIso);
+    }
+
+    return hasMore;
+  }
+
+  private recomputeNextAlarmSync(hasMoreOverdue = false): void {
+    if (hasMoreOverdue) {
+      void this.ctx.storage.setAlarm(Date.now() + 100);
+      return;
+    }
+
+    const candidatesMs: number[] = [];
+
+    const activeTasks = this.sql
+      .exec<{ lease_expires_at: string | null; started_at: string | null; max_runtime_secs: number; deadline_at: string | null }>(
+        `SELECT lease_expires_at, started_at, max_runtime_secs, deadline_at
+         FROM tasks WHERE status IN ('accepted', 'running')`
+      )
+      .toArray();
+    for (const t of activeTasks) {
+      if (t.lease_expires_at) {
+        candidatesMs.push(parseRfc3339Ms(t.lease_expires_at) + LEASE_GRACE_SECS * 1000);
+      }
+      if (t.started_at) {
+        candidatesMs.push(parseRfc3339Ms(addSecondsRfc3339(t.started_at, t.max_runtime_secs)));
+      }
+      if (t.deadline_at) {
+        candidatesMs.push(parseRfc3339Ms(t.deadline_at));
+      }
+    }
+
+    const nextApp = this.sql
+      .exec<{ expires_at: string }>(
+        `SELECT expires_at FROM approvals WHERE status = 'pending' ORDER BY expires_at ASC LIMIT 1`
+      )
+      .toArray()[0];
+    if (nextApp) candidatesMs.push(parseRfc3339Ms(nextApp.expires_at));
+
+    const nextCandMem = this.sql
+      .exec<{ candidate_expires_at: string }>(
+        `SELECT candidate_expires_at FROM memory_entries WHERE status = 'candidate' AND candidate_expires_at IS NOT NULL ORDER BY candidate_expires_at ASC LIMIT 1`
+      )
+      .toArray()[0];
+    if (nextCandMem) candidatesMs.push(parseRfc3339Ms(nextCandMem.candidate_expires_at));
+
+    const nextValidMem = this.sql
+      .exec<{ valid_until: string }>(
+        `SELECT valid_until FROM memory_entries WHERE status = 'active' AND valid_until IS NOT NULL ORDER BY valid_until ASC LIMIT 1`
+      )
+      .toArray()[0];
+    if (nextValidMem) candidatesMs.push(parseRfc3339Ms(nextValidMem.valid_until));
+
+    const nextOutbox = this.sql
+      .exec<{ next_retry_at: string }>(
+        `SELECT next_retry_at FROM vector_sync_outbox WHERE status = 'pending' ORDER BY next_retry_at ASC LIMIT 1`
+      )
+      .toArray()[0];
+    if (nextOutbox) candidatesMs.push(parseRfc3339Ms(nextOutbox.next_retry_at));
+
+    if (this.metricsBuffer.size > 0) {
+      candidatesMs.push(this.metricsLastFlushMs + METRICS_FLUSH_INTERVAL_MS);
+    }
+
+    const valid = candidatesMs.filter((n) => Number.isFinite(n));
+    if (valid.length === 0) {
+      void this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const earliest = Math.min(...valid);
+    void this.ctx.storage.setAlarm(Math.max(Date.now() + 100, earliest));
+  }
+
+  override async alarm(): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const hasMore = this.reconcileOverdueItemsSync();
+      this.recomputeNextAlarmSync(hasMore);
+    });
+    await this.processVectorOutboxOnce();
+  }
+
+  // ==================== AUTH & BOOTSTRAP ====================
+
+  async authenticateKey(keyHash: string): Promise<AuthPrincipal | null> {
+    return this.ctx.storage.transactionSync(() => {
+      const op = this.sql
+        .exec<{ id: string; api_key_prefix: string }>(
+          `SELECT id, api_key_prefix FROM operators WHERE api_key_hash = ? AND status = 'active' LIMIT 1`,
+          keyHash
+        )
+        .toArray()[0];
+      if (op) {
+        return { kind: "operator", operatorId: op.id, prefix: op.api_key_prefix } as AuthPrincipal;
+      }
+      const node = this.sql
+        .exec<{ id: string; role: NodeRole; api_key_prefix: string }>(
+          `SELECT id, role, api_key_prefix FROM nodes WHERE api_key_hash = ? AND status != 'disabled' LIMIT 1`,
+          keyHash
+        )
+        .toArray()[0];
+      if (node) {
+        return { kind: "node", nodeId: node.id, role: node.role, prefix: node.api_key_prefix } as AuthPrincipal;
+      }
+      return null;
+    });
+  }
+
+  async seedMvp(options?: { project_token_budget?: number }): Promise<DoHttpResult> {
+    const kOp = await generateApiKey("operator");
+    const kCtr01 = await generateApiKey("node");
+    const kCtr02 = await generateApiKey("node");
+    const kCtr05 = await generateApiKey("node");
+
+    return this.ctx.storage.transactionSync(() => {
+      const existingOps = this.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM operators`)
+        .one().cnt;
+      if (existingOps > 0) {
+        return {
+          status: 409,
+          body: { error: "ALREADY_BOOTSTRAPPED", message: "Bootstrap sudah terkunci." },
+        };
+      }
+      const nowIso = nowRfc3339();
+      const projId = "prj_mvp_01";
+      const budget = options?.project_token_budget ?? 200000;
+
+      this.sql.exec(
+        `INSERT INTO operators (id, label, status, api_key_hash, api_key_prefix, created_at, updated_at)
+         VALUES ('op_android_main', 'MuseHub Studio Android', 'active', ?, ?, ?, ?)`,
+        kOp.keyHash,
+        kOp.prefix,
+        nowIso,
+        nowIso
+      );
+
+      this.sql.exec(
+        `INSERT INTO projects (id, name, status, token_budget, token_reserved, token_used, artifact_bytes_used, policy_json, created_at, updated_at)
+         VALUES (?, 'MuseHub MVP Workspace', 'active', ?, 0, 0, 0, '{}', ?, ?)`,
+        projId,
+        budget,
+        nowIso,
+        nowIso
+      );
+
+      const seeds: Array<[string, NodeRole, { keyHash: string; prefix: string }]> = [
+        ["CTR-01", "planner", kCtr01],
+        ["CTR-02", "research", kCtr02],
+        ["CTR-05", "failover", kCtr05],
+      ];
+      for (const [id, role, k] of seeds) {
+        this.sql.exec(
+          `INSERT INTO nodes (id, role, status, protocol_version, skill_version, quota_state, api_key_hash, api_key_prefix, created_at, updated_at)
+           VALUES (?, ?, 'idle', 1, 'v1', 'ok', ?, ?, ?, ?)`,
+          id,
+          role,
+          k.keyHash,
+          k.prefix,
+          nowIso,
+          nowIso
+        );
+        this.sql.exec(
+          `INSERT INTO project_nodes (project_id, node_id, created_at) VALUES (?, ?, ?)`,
+          projId,
+          id,
+          nowIso
+        );
+      }
+
+      return {
+        status: 201,
+        body: {
+          project_id: projId,
+          operator: { id: "op_android_main", api_key: kOp.rawKey },
+          nodes: {
+            "CTR-01": { role: "planner", api_key: kCtr01.rawKey },
+            "CTR-02": { role: "research", api_key: kCtr02.rawKey },
+            "CTR-05": { role: "failover", api_key: kCtr05.rawKey },
+          },
+        },
+      };
+    });
+  }
+
+  async rotateNodeKey(
+    nodeId: string,
+    operatorId: string,
+    input: { release_active_lease: boolean; skill_version?: string; protocol_version?: number }
+  ): Promise<DoHttpResult> {
+    const newKey = await generateApiKey("node");
+    return this.ctx.storage.transactionSync(() => {
+      const node = this.sql
+        .exec<{ id: string; role: string }>(
+          `SELECT id, role FROM nodes WHERE id = ? LIMIT 1`,
+          nodeId
+        )
+        .toArray()[0];
+      if (!node) {
+        return { status: 404, body: { error: "NODE_NOT_FOUND" } };
+      }
+
+      const nowIso = nowRfc3339();
+      this.sql.exec(
+        `UPDATE nodes
+         SET api_key_hash = ?,
+             api_key_prefix = ?,
+             key_rotated_at = ?,
+             skill_version = COALESCE(?, skill_version),
+             protocol_version = COALESCE(?, protocol_version),
+             updated_at = ?
+         WHERE id = ?`,
+        newKey.keyHash,
+        newKey.prefix,
+        nowIso,
+        input.skill_version ?? null,
+        input.protocol_version ?? null,
+        nowIso,
+        nodeId
+      );
+
+      let releasedTaskId: string | null = null;
+      if (input.release_active_lease) {
+        const active = this.sql
+          .exec<{ id: string; project_id: string; target_role: string; reserved_tokens: number }>(
+            `SELECT id, project_id, target_role, reserved_tokens
+             FROM tasks WHERE assigned_node_id = ? AND status IN ('accepted', 'running') LIMIT 1`,
+            nodeId
+          )
+          .toArray()[0];
+        if (active) {
+          releasedTaskId = active.id;
+          if (active.reserved_tokens > 0) {
+            this.sql.exec(
+              `UPDATE projects SET token_reserved = MAX(0, token_reserved - ?), updated_at = ? WHERE id = ?`,
+              active.reserved_tokens,
+              nowIso,
+              active.project_id
+            );
+          }
+          this.sql.exec(
+            `UPDATE tasks
+             SET status = 'queued',
+                 fencing_token = fencing_token + 1,
+                 assigned_node_id = NULL,
+                 lease_token_hash = NULL,
+                 lease_expires_at = NULL,
+                 reserved_tokens = 0,
+                 updated_at = ?
+             WHERE id = ?`,
+            nowIso,
+            active.id
+          );
+          insertTaskEventSync(this.sql, {
+            taskId: active.id,
+            nodeId,
+            operatorId,
+            eventType: "failover",
+            detail: { reason: "node_key_rotated" },
+            nowIso,
+          });
+          bumpWakeEpochSync(this.sql, active.target_role, nowIso);
+          bumpWakeEpochSync(this.sql, "failover", nowIso);
+        }
+      }
+
+      bumpWakeEpochSync(this.sql, node.role, nowIso);
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync();
+
+      return {
+        status: 200,
+        body: {
+          node_id: nodeId,
+          role: node.role,
+          api_key: newKey.rawKey,
+          api_key_prefix: newKey.prefix,
+          key_rotated_at: nowIso,
+          released_task_id: releasedTaskId,
+        },
+      };
+    });
+  }
+
+  // ==================== TASKS & APPROVALS ====================
+
+  async recordPolicyBlocked(
+    projectId: string,
+    principal: AuthPrincipal,
+    field: string
+  ): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const proj = this.sql
+        .exec<{ id: string }>(`SELECT id FROM projects WHERE id = ? LIMIT 1`, projectId)
+        .toArray()[0];
+      if (!proj) return;
+      const taskId = uid("tsk_blk");
+      this.sql.exec(
+        `INSERT INTO tasks (id, project_id, context_hash, target_role, status, side_effect_risk, objective, available_at, created_at, updated_at)
+         VALUES (?, ?, 'blocked', 'planner', 'cancelled', 'none', '[POLICY_BLOCKED]', ?, ?, ?)`,
+        taskId,
+        projectId,
+        nowIso,
+        nowIso,
+        nowIso
+      );
+      insertTaskEventSync(this.sql, {
+        taskId,
+        nodeId: principal.kind === "node" ? principal.nodeId : null,
+        operatorId: principal.kind === "operator" ? principal.operatorId : null,
+        eventType: "policy_blocked",
+        detail: { field, code: "SECRET_DETECTED" },
+        nowIso,
+      });
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+    });
+  }
+
+  async createTask(
+    principal: AuthPrincipal,
+    input: {
+      project_id: string;
+      parent_task_id?: string | null;
+      idempotency_key?: string;
+      target_role: NodeRole;
+      objective: string;
+      context: Record<string, any>;
+      acceptance: string[];
+      constraints: string[];
+      output_limit_words: number;
+      token_budget: number;
+      lease_duration_secs: number;
+      max_runtime_secs: number;
+      side_effect_risk: string;
+      priority: number;
+      allow_cache: boolean;
+      cache_ttl_secs: number;
+      available_at?: string;
+      deadline_at?: string;
+    },
+    contextHash: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const hasMore = this.reconcileOverdueItemsSync();
+      const nowIso = nowRfc3339();
+
+      const proj = this.sql
+        .exec<{ id: string; status: string }>(
+          `SELECT id, status FROM projects WHERE id = ? LIMIT 1`,
+          input.project_id
+        )
+        .toArray()[0];
+      if (!proj) {
+        return { status: 404, body: { error: "PROJECT_NOT_FOUND" } };
+      }
+
+      if (principal.kind === "node") {
+        if (principal.role !== "planner") {
+          return { status: 403, body: { error: "PLANNER_ROLE_REQUIRED" } };
+        }
+        const member = this.sql
+          .exec<{ node_id: string }>(
+            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+            input.project_id,
+            principal.nodeId
+          )
+          .toArray()[0];
+        if (!member) {
+          return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        }
+      }
+
+      if (input.idempotency_key) {
+        const dup = this.sql
+          .exec<{ id: string; status: string; context_hash: string }>(
+            `SELECT id, status, context_hash FROM tasks WHERE idempotency_key = ? LIMIT 1`,
+            input.idempotency_key
+          )
+          .toArray()[0];
+        if (dup) {
+          return {
+            status: 200,
+            body: {
+              task_id: dup.id,
+              status: dup.status,
+              context_hash: dup.context_hash,
+              idempotent_replay: true,
+              cache_hit: false,
+            },
+          };
+        }
+      }
+
+      if (input.allow_cache) {
+        const cached = this.sql
+          .exec<{ id: string; result_hash: string | null; result_json: string | null }>(
+            `SELECT id, result_hash, result_json FROM tasks
+             WHERE project_id = ? AND context_hash = ? AND status = 'completed'
+               AND cache_expires_at IS NOT NULL AND cache_expires_at > ?
+             ORDER BY updated_at DESC LIMIT 1`,
+            input.project_id,
+            contextHash,
+            nowIso
+          )
+          .toArray()[0];
+        if (cached) {
+          return {
+            status: 200,
+            body: {
+              task_id: cached.id,
+              status: "completed",
+              context_hash: contextHash,
+              cache_hit: true,
+              result_hash: cached.result_hash,
+              result: cached.result_json ? JSON.parse(cached.result_json) : null,
+            },
+          };
+        }
+      }
+
+      const needsApproval =
+        input.side_effect_risk === "external_write" ||
+        input.side_effect_risk === "irreversible";
+      const taskStatus = needsApproval ? "waiting_approval" : "queued";
+      const taskId = uid("tsk");
+      const availableAt = input.available_at ?? nowIso;
+      const cacheExpiresAt = addSecondsRfc3339(nowIso, input.cache_ttl_secs);
+
+      this.sql.exec(
+        `INSERT INTO tasks (
+           id, project_id, parent_task_id, idempotency_key, protocol_version,
+           context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
+           status, side_effect_risk, priority, objective, context_json, acceptance_json,
+           constraints_json, output_limit_words, token_budget, lease_duration_secs,
+           max_runtime_secs, available_at, deadline_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        taskId,
+        input.project_id,
+        input.parent_task_id ?? null,
+        input.idempotency_key ?? null,
+        contextHash,
+        input.allow_cache ? 1 : 0,
+        cacheExpiresAt,
+        input.target_role,
+        taskStatus,
+        input.side_effect_risk,
+        input.priority,
+        input.objective,
+        JSON.stringify(input.context ?? {}),
+        JSON.stringify(input.acceptance ?? []),
+        JSON.stringify(input.constraints ?? []),
+        input.output_limit_words,
+        input.token_budget,
+        input.lease_duration_secs,
+        input.max_runtime_secs,
+        availableAt,
+        input.deadline_at ?? null,
+        nowIso,
+        nowIso
+      );
+
+      insertTaskEventSync(this.sql, {
+        taskId,
+        nodeId: principal.kind === "node" ? principal.nodeId : null,
+        operatorId: principal.kind === "operator" ? principal.operatorId : null,
+        eventType: "created",
+        detail: { target_role: input.target_role, side_effect_risk: input.side_effect_risk },
+        nowIso,
+      });
+
+      let approvalId: string | null = null;
+      if (needsApproval) {
+        approvalId = uid("apr");
+        const expAt = addSecondsRfc3339(nowIso, 1800);
+        this.sql.exec(
+          `INSERT INTO approvals (id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+          approvalId,
+          input.project_id,
+          taskId,
+          input.side_effect_risk,
+          input.objective.slice(0, 120),
+          principal.kind === "node" ? principal.nodeId : principal.operatorId,
+          expAt,
+          nowIso
+        );
+        insertTaskEventSync(this.sql, {
+          taskId,
+          nodeId: principal.kind === "node" ? principal.nodeId : null,
+          operatorId: principal.kind === "operator" ? principal.operatorId : null,
+          eventType: "waiting_approval",
+          detail: { approval_id: approvalId, expires_at: expAt },
+          nowIso,
+        });
+      } else {
+        bumpWakeEpochSync(this.sql, input.target_role, nowIso);
+      }
+
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync(hasMore);
+
+      return {
+        status: 201,
+        body: {
+          task_id: taskId,
+          status: taskStatus,
+          context_hash: contextHash,
+          cache_hit: false,
+          approval_id: approvalId,
+        },
+      };
+    });
+  }
+
+  async claimTask(nodeId: string, authRole: NodeRole): Promise<DoHttpResult> {
+    const lease = await generateOpaqueToken("lease");
+    return this.ctx.storage.transactionSync(() => {
+      const hasMore = this.reconcileOverdueItemsSync();
+      const nowIso = nowRfc3339();
+      const nowMs = parseRfc3339Ms(nowIso);
+
+      const node = this.sql
+        .exec<{ id: string; role: NodeRole; cooldown_until: string | null }>(
+          `SELECT id, role, cooldown_until FROM nodes WHERE id = ? LIMIT 1`,
+          nodeId
+        )
+        .toArray()[0];
+      if (!node) {
+        return { status: 404, body: { error: "NODE_NOT_FOUND" } };
+      }
+
+      this.sql.exec(`UPDATE nodes SET last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+
+      if (node.cooldown_until && parseRfc3339Ms(node.cooldown_until) > nowMs) {
+        const retryAfter = Math.max(1, Math.ceil((parseRfc3339Ms(node.cooldown_until) - nowMs) / 1000));
+        this.recomputeNextAlarmSync(hasMore);
+        return {
+          status: 429,
+          headers: { "Retry-After": String(retryAfter) },
+          body: { error: "NODE_COOLDOWN", retry_after_seconds: retryAfter },
+        };
+      }
+
+      const active = this.sql
+        .exec<{ id: string; lease_expires_at: string }>(
+          `SELECT id, lease_expires_at FROM tasks
+           WHERE assigned_node_id = ? AND status IN ('accepted', 'running') AND lease_expires_at > ?
+           LIMIT 1`,
+          nodeId,
+          nowIso
+        )
+        .toArray()[0];
+      if (active) {
+        this.bufferRoutineMetric(nodeId, "claim_busy", nowIso);
+        this.recomputeNextAlarmSync(hasMore);
+        return {
+          status: 409,
+          body: {
+            code: "node_busy",
+            retryable: true,
+            active_task_id: active.id,
+            lease_expires_at: active.lease_expires_at,
+          },
+        };
+      }
+
+      const candidate = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          target_role: NodeRole;
+          objective: string;
+          context_json: string;
+          acceptance_json: string;
+          constraints_json: string;
+          output_limit_words: number;
+          token_budget: number;
+          lease_duration_secs: number;
+          max_runtime_secs: number;
+          started_at: string | null;
+          deadline_at: string | null;
+          fencing_token: number;
+        }>(
+          `SELECT t.id, t.project_id, t.target_role, t.objective, t.context_json,
+                  t.acceptance_json, t.constraints_json, t.output_limit_words,
+                  t.token_budget, t.lease_duration_secs, t.max_runtime_secs,
+                  t.started_at, t.deadline_at, t.fencing_token
+           FROM tasks t
+           JOIN project_nodes pn ON pn.project_id = t.project_id AND pn.node_id = ?
+           JOIN projects p ON p.id = t.project_id AND p.status = 'active'
+           WHERE t.status = 'queued'
+             AND t.available_at <= ?
+             AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1))
+             AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
+           ORDER BY t.priority DESC, t.created_at ASC
+           LIMIT 1`,
+          nodeId,
+          nowIso,
+          authRole,
+          authRole
+        )
+        .toArray()[0];
+
+      if (!candidate) {
+        this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 204, body: null };
+      }
+
+      const startedAt = candidate.started_at ?? nowIso;
+      const runtimeCap = computeRuntimeCapIso(startedAt, candidate.max_runtime_secs, candidate.deadline_at);
+      const rawLeaseExp = addSecondsRfc3339(nowIso, candidate.lease_duration_secs);
+      const leaseExp = minIso(rawLeaseExp, runtimeCap);
+      const nextFencing = candidate.fencing_token + 1;
+
+      if (candidate.token_budget > 0) {
+        this.sql.exec(
+          `UPDATE projects SET token_reserved = token_reserved + ?, updated_at = ? WHERE id = ?`,
+          candidate.token_budget,
+          nowIso,
+          candidate.project_id
+        );
+      }
+
+      this.sql.exec(
+        `UPDATE tasks
+         SET status = 'accepted',
+             assigned_node_id = ?,
+             reserved_tokens = ?,
+             fencing_token = ?,
+             attempt_count = attempt_count + 1,
+             lease_token_hash = ?,
+             started_at = ?,
+             lease_expires_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'queued'`,
+        nodeId,
+        candidate.token_budget,
+        nextFencing,
+        lease.hash,
+        startedAt,
+        leaseExp,
+        nowIso,
+        candidate.id
+      );
+
+      this.sql.exec(`UPDATE nodes SET status = 'busy', updated_at = ? WHERE id = ?`, nowIso, nodeId);
+      this.bufferRoutineMetric(nodeId, "claim_hit", nowIso);
+      insertTaskEventSync(this.sql, {
+        taskId: candidate.id,
+        nodeId,
+        eventType: "claim_hit",
+        detail: { fencing_token: nextFencing, role: candidate.target_role },
+        nowIso,
+      });
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync(hasMore);
+
+      return {
+        status: 200,
+        body: {
+          v: 1,
+          task_id: candidate.id,
+          project_id: candidate.project_id,
+          role: candidate.target_role,
+          fencing_token: nextFencing,
+          lease_token: lease.token,
+          lease_expires_at: leaseExp,
+          objective: candidate.objective,
+          context: JSON.parse(candidate.context_json),
+          acceptance: JSON.parse(candidate.acceptance_json),
+          constraints: JSON.parse(candidate.constraints_json),
+          output_limit_words: candidate.output_limit_words,
+        },
+      };
+    });
+  }
+
+  async heartbeatTask(
+    taskId: string,
+    nodeId: string,
+    fencingToken: number,
+    leaseTokenHash: string,
+    extendSecs: number
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const hasMore = this.reconcileOverdueItemsSync();
+      const nowIso = nowRfc3339();
+      const nowMs = parseRfc3339Ms(nowIso);
+
+      const task = this.sql
+        .exec<{
+          id: string;
+          status: string;
+          assigned_node_id: string | null;
+          fencing_token: number;
+          lease_token_hash: string | null;
+          started_at: string | null;
+          max_runtime_secs: number;
+          deadline_at: string | null;
+        }>(
+          `SELECT id, status, assigned_node_id, fencing_token, lease_token_hash, started_at, max_runtime_secs, deadline_at
+           FROM tasks WHERE id = ? LIMIT 1`,
+          taskId
+        )
+        .toArray()[0];
+
+      if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (
+        task.assigned_node_id !== nodeId ||
+        task.fencing_token !== fencingToken ||
+        task.lease_token_hash !== leaseTokenHash ||
+        (task.status !== "accepted" && task.status !== "running")
+      ) {
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 409, body: { error: "STALE_FENCING_OR_LEASE" } };
+      }
+
+      const capIso = task.started_at
+        ? computeRuntimeCapIso(task.started_at, task.max_runtime_secs, task.deadline_at)
+        : task.deadline_at;
+      if (capIso && nowMs >= parseRfc3339Ms(capIso)) {
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 409, body: { error: "TASK_MAX_RUNTIME_EXCEEDED" } };
+      }
+
+      const rawExp = addSecondsRfc3339(nowIso, extendSecs);
+      const nextExp = capIso ? minIso(rawExp, capIso) : rawExp;
+
+      this.sql.exec(
+        `UPDATE tasks SET status = 'running', lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND fencing_token = ? AND status IN ('accepted', 'running')`,
+        nextExp,
+        nowIso,
+        taskId,
+        fencingToken
+      );
+      this.sql.exec(`UPDATE nodes SET last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+      this.bufferRoutineMetric(nodeId, "heartbeat", nowIso);
+      this.recomputeNextAlarmSync(hasMore);
+
+      return { status: 200, body: { task_id: taskId, status: "running", lease_expires_at: nextExp } };
+    });
+  }
+
+  async completeTask(
+    taskId: string,
+    nodeId: string,
+    fencingToken: number,
+    leaseTokenHash: string,
+    actualTokenUsed: number,
+    resultJson: string,
+    resultHash: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const task = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          status: string;
+          assigned_node_id: string | null;
+          fencing_token: number;
+          lease_token_hash: string | null;
+          reserved_tokens: number;
+          token_budget: number;
+          result_hash: string | null;
+        }>(
+          `SELECT id, project_id, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, token_budget, result_hash
+           FROM tasks WHERE id = ? LIMIT 1`,
+          taskId
+        )
+        .toArray()[0];
+
+      if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+
+      // Check idempotency BEFORE expiry check
+      if (
+        task.status === "completed" &&
+        task.assigned_node_id === nodeId &&
+        task.fencing_token === fencingToken &&
+        task.lease_token_hash === leaseTokenHash
+      ) {
+        if (task.result_hash === resultHash) {
+          return {
+            status: 200,
+            body: { task_id: taskId, status: "completed", result_hash: resultHash, idempotent_replay: true },
+          };
+        }
+        return { status: 409, body: { code: "result_conflict", error: "RESULT_CONFLICT" } };
+      }
+
+      const hasMore = this.reconcileOverdueItemsSync();
+      if (
+        task.assigned_node_id !== nodeId ||
+        task.fencing_token !== fencingToken ||
+        task.lease_token_hash !== leaseTokenHash ||
+        (task.status !== "accepted" && task.status !== "running")
+      ) {
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 409, body: { error: "STALE_FENCING_OR_LEASE" } };
+      }
+
+      const upd = this.sql.exec(
+        `UPDATE tasks
+         SET status = 'completed',
+             result_hash = ?,
+             result_json = ?,
+             token_used = ?,
+             reserved_tokens = 0,
+             lease_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status IN ('accepted', 'running') AND fencing_token = ?`,
+        resultHash,
+        resultJson,
+        actualTokenUsed,
+        nowIso,
+        taskId,
+        fencingToken
+      );
+
+      if (upd.rowsWritten === 0) {
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 409, body: { error: "CONCURRENT_STATE_CONFLICT" } };
+      }
+
+      this.sql.exec(
+        `UPDATE projects
+         SET token_reserved = MAX(0, token_reserved - ?),
+             token_used = token_used + ?,
+             updated_at = ?
+         WHERE id = ?`,
+        task.reserved_tokens,
+        actualTokenUsed,
+        nowIso,
+        task.project_id
+      );
+
+      this.sql.exec(`UPDATE nodes SET status = 'idle', last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nodeId);
+
+      const budgetExceeded = task.token_budget > 0 && actualTokenUsed > task.token_budget;
+      insertTaskEventSync(this.sql, {
+        taskId,
+        nodeId,
+        eventType: "completed",
+        detail: { actual_token_used: actualTokenUsed, budget_exceeded: budgetExceeded },
+        nowIso,
+      });
+      if (budgetExceeded) {
+        insertTaskEventSync(this.sql, {
+          taskId,
+          nodeId,
+          eventType: "budget_exceeded",
+          detail: { reserved: task.reserved_tokens, actual: actualTokenUsed },
+          nowIso,
+        });
+      }
+      bumpWakeEpochSync(this.sql, "planner", nowIso);
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync(hasMore);
+
+      return {
+        status: 200,
+        body: {
+          task_id: taskId,
+          status: "completed",
+          result_hash: resultHash,
+          budget_exceeded: budgetExceeded,
+        },
+      };
+    });
+  }
+
+  async failTask(
+    taskId: string,
+    nodeId: string,
+    fencingToken: number,
+    leaseTokenHash: string,
+    reason: string,
+    quotaCooldown: boolean,
+    cooldownSecs: number,
+    actualTokenUsed: number
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const hasMore = this.reconcileOverdueItemsSync();
+      const nowIso = nowRfc3339();
+      const task = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          target_role: string;
+          status: string;
+          assigned_node_id: string | null;
+          fencing_token: number;
+          lease_token_hash: string | null;
+          reserved_tokens: number;
+          attempt_count: number;
+          max_attempts: number;
+        }>(
+          `SELECT id, project_id, target_role, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, attempt_count, max_attempts
+           FROM tasks WHERE id = ? LIMIT 1`,
+          taskId
+        )
+        .toArray()[0];
+
+      if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (
+        task.assigned_node_id !== nodeId ||
+        task.fencing_token !== fencingToken ||
+        task.lease_token_hash !== leaseTokenHash ||
+        (task.status !== "accepted" && task.status !== "running")
+      ) {
+        this.recomputeNextAlarmSync(hasMore);
+        return { status: 409, body: { error: "STALE_FENCING_OR_LEASE" } };
+      }
+
+      const exhausted = task.attempt_count >= task.max_attempts;
+      const nextStatus = exhausted ? "dead_letter" : "queued";
+
+      this.sql.exec(
+        `UPDATE tasks
+         SET status = ?,
+             failover_eligible = CASE WHEN ? = 'queued' THEN 1 ELSE failover_eligible END,
+             assigned_node_id = NULL,
+             lease_token_hash = NULL,
+             lease_expires_at = NULL,
+             reserved_tokens = 0,
+             token_used = token_used + ?,
+             updated_at = ?
+         WHERE id = ? AND status IN ('accepted', 'running') AND fencing_token = ?`,
+        nextStatus,
+        nextStatus,
+        actualTokenUsed,
+        nowIso,
+        taskId,
+        fencingToken
+      );
+
+      this.sql.exec(
+        `UPDATE projects
+         SET token_reserved = MAX(0, token_reserved - ?),
+             token_used = token_used + ?,
+             updated_at = ?
+         WHERE id = ?`,
+        task.reserved_tokens,
+        actualTokenUsed,
+        nowIso,
+        task.project_id
+      );
+
+      if (quotaCooldown) {
+        const cdUntil = addSecondsRfc3339(nowIso, cooldownSecs);
+        this.sql.exec(
+          `UPDATE nodes SET status = 'cooldown', quota_state = 'cooldown', cooldown_until = ?, updated_at = ? WHERE id = ?`,
+          cdUntil,
+          nowIso,
+          nodeId
+        );
+      } else {
+        this.sql.exec(`UPDATE nodes SET status = 'idle', updated_at = ? WHERE id = ?`, nowIso, nodeId);
+      }
+
+      insertTaskEventSync(this.sql, {
+        taskId,
+        nodeId,
+        eventType: quotaCooldown ? "quota_cooldown" : "failed",
+        detail: { reason: redactSecrets(reason).slice(0, 400), next_status: nextStatus },
+        nowIso,
+      });
+      if (exhausted) {
+        insertTaskEventSync(this.sql, { taskId, nodeId, eventType: "dead_letter", detail: { reason }, nowIso });
+      } else {
+        insertTaskEventSync(this.sql, { taskId, nodeId, eventType: "failover", detail: { target_role: task.target_role }, nowIso });
+        bumpWakeEpochSync(this.sql, task.target_role, nowIso);
+        bumpWakeEpochSync(this.sql, "failover", nowIso);
+      }
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync(hasMore);
+
+      return { status: 200, body: { task_id: taskId, status: nextStatus, failover_eligible: !exhausted } };
+    });
+  }
+
+  async decideApproval(
+    approvalId: string,
+    operatorId: string,
+    decision: "approve" | "reject",
+    note?: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const app = this.sql
+        .exec<{ id: string; task_id: string; status: string; expires_at: string }>(
+          `SELECT id, task_id, status, expires_at FROM approvals WHERE id = ? LIMIT 1`,
+          approvalId
+        )
+        .toArray()[0];
+
+      if (!app) return { status: 404, body: { error: "APPROVAL_NOT_FOUND" } };
+      if (app.status !== "pending") {
+        return { status: 409, body: { error: "APPROVAL_ALREADY_DECIDED", status: app.status } };
+      }
+
+      if (parseRfc3339Ms(app.expires_at) <= parseRfc3339Ms(nowIso)) {
+        this.sql.exec(
+          `UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'`,
+          nowIso,
+          approvalId
+        );
+        this.sql.exec(
+          `UPDATE tasks SET status = 'dead_letter', updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+          nowIso,
+          app.task_id
+        );
+        insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "approval_expired", detail: { approval_id: approvalId }, nowIso });
+        insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "dead_letter", detail: { reason: "approval_expired" }, nowIso });
+        bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+        this.recomputeNextAlarmSync();
+        return { status: 409, body: { error: "APPROVAL_EXPIRED" } };
+      }
+
+      const nextAppStatus = decision === "approve" ? "used" : "rejected";
+      const upd = this.sql.exec(
+        `UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+        nextAppStatus,
+        operatorId,
+        nowIso,
+        approvalId,
+        nowIso
+      );
+      if (upd.rowsWritten === 0) {
+        return { status: 409, body: { error: "APPROVAL_CONFLICT" } };
+      }
+
+      const nextTaskStatus = decision === "approve" ? "queued" : "cancelled";
+      const taskRow = this.sql
+        .exec<{ target_role: string }>(`SELECT target_role FROM tasks WHERE id = ? LIMIT 1`, app.task_id)
+        .toArray()[0];
+
+      this.sql.exec(
+        `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+        nextTaskStatus,
+        nowIso,
+        app.task_id
+      );
+      insertTaskEventSync(this.sql, {
+        taskId: app.task_id,
+        operatorId,
+        eventType: "approval_decided",
+        detail: { decision, note: note ?? "" },
+        nowIso,
+      });
+      if (decision === "approve" && taskRow) {
+        bumpWakeEpochSync(this.sql, taskRow.target_role, nowIso);
+      }
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync();
+
+      return {
+        status: 200,
+        body: { approval_id: approvalId, status: nextAppStatus, task_id: app.task_id, task_status: nextTaskStatus },
+      };
+    });
+  }
+
+  // ==================== ARTIFACTS ====================
+
+  async checkArtifactUploadEligibility(
+    principal: AuthPrincipal,
+    projectId: string,
+    taskId: string,
+    sizeBytes: number,
+    maxProjectBytes = 50 * 1024 * 1024
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    return this.ctx.storage.transactionSync(() => {
+      const proj = this.sql
+        .exec<{ id: string; artifact_bytes_used: number }>(
+          `SELECT id, artifact_bytes_used FROM projects WHERE id = ? LIMIT 1`,
+          projectId
+        )
+        .toArray()[0];
+      if (!proj) return { ok: false, status: 404, error: "PROJECT_NOT_FOUND" };
+
+      if (principal.kind === "node") {
+        const mem = this.sql
+          .exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, projectId, principal.nodeId)
+          .toArray()[0];
+        if (!mem) return { ok: false, status: 403, error: "PROJECT_ACCESS_DENIED" };
+      }
+
+      const t = this.sql
+        .exec<{ id: string }>(`SELECT id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, taskId, projectId)
+        .toArray()[0];
+      if (!t) return { ok: false, status: 404, error: "TASK_NOT_FOUND" };
+
+      if (proj.artifact_bytes_used + sizeBytes > maxProjectBytes) {
+        return { ok: false, status: 413, error: "PROJECT_ARTIFACT_QUOTA_EXCEEDED" };
+      }
+      return { ok: true };
+    });
+  }
+
+  async saveArtifactMetadataSync(params: {
+    artifactId: string;
+    projectId: string;
+    taskId: string;
+    nodeId: string;
+    kind: string;
+    title: string;
+    version: number;
+    mimeType: string;
+    storageBackend: "do_blob" | "r2";
+    storageKey: string;
+    sha256: string;
+    sizeBytes: number;
+    summary: string;
+    expiresAt?: string;
+    blobBytes?: Uint8Array;
+  }): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      try {
+        this.sql.exec(
+          `INSERT INTO artifacts (
+             id, project_id, task_id, node_id, kind, title, version, mime_type,
+             storage_backend, storage_key, sha256, size_bytes, summary, expires_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          params.artifactId,
+          params.projectId,
+          params.taskId,
+          params.nodeId,
+          params.kind,
+          params.title,
+          params.version,
+          params.mimeType,
+          params.storageBackend,
+          params.storageKey,
+          params.sha256,
+          params.sizeBytes,
+          params.summary,
+          params.expiresAt ?? null,
+          nowIso
+        );
+        if (params.storageBackend === "do_blob" && params.blobBytes) {
+          this.sql.exec(
+            `INSERT INTO artifact_blobs (artifact_id, content_blob, created_at) VALUES (?, ?, ?)`,
+            params.artifactId,
+            params.blobBytes,
+            nowIso
+          );
+        }
+        this.sql.exec(
+          `UPDATE projects SET artifact_bytes_used = artifact_bytes_used + ?, updated_at = ? WHERE id = ?`,
+          params.sizeBytes,
+          nowIso,
+          params.projectId
+        );
+        bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+        return {
+          status: 201,
+          body: {
+            artifact_id: params.artifactId,
+            project_id: params.projectId,
+            task_id: params.taskId,
+            storage_backend: params.storageBackend,
+            sha256: params.sha256,
+            size_bytes: params.sizeBytes,
+            created_at: nowIso,
+          },
+        };
+      } catch (err) {
+        return {
+          status: 409,
+          body: { error: "ARTIFACT_INSERT_CONFLICT", message: String(err) },
+        };
+      }
+    });
+  }
+
+  async getArtifactMeta(artifactId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          task_id: string;
+          node_id: string;
+          kind: string;
+          title: string;
+          version: number;
+          mime_type: string;
+          storage_backend: string;
+          storage_key: string;
+          sha256: string;
+          size_bytes: number;
+          summary: string;
+          created_at: string;
+        }>(`SELECT * FROM artifacts WHERE id = ? LIMIT 1`, artifactId)
+        .toArray()[0];
+      if (!row) return { status: 404, body: { error: "ARTIFACT_NOT_FOUND" } };
+      if (principal.kind === "node") {
+        const mem = this.sql
+          .exec<{ node_id: string }>(
+            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+            row.project_id,
+            principal.nodeId
+          )
+          .toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      return { status: 200, body: row };
+    });
+  }
+
+  async getArtifactForDownload(artifactId: string): Promise<{
+    id: string;
+    project_id: string;
+    title: string;
+    mime_type: string;
+    storage_backend: string;
+    storage_key: string;
+    blob_b64?: string;
+  } | null> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<{
+          id: string;
+          project_id: string;
+          title: string;
+          mime_type: string;
+          storage_backend: string;
+          storage_key: string;
+        }>(
+          `SELECT id, project_id, title, mime_type, storage_backend, storage_key FROM artifacts WHERE id = ? LIMIT 1`,
+          artifactId
+        )
+        .toArray()[0];
+      if (!row) return null;
+      if (row.storage_backend === "do_blob") {
+        const blobRow = this.sql
+          .exec<{ content_blob: ArrayBuffer }>(`SELECT content_blob FROM artifact_blobs WHERE artifact_id = ? LIMIT 1`, artifactId)
+          .toArray()[0];
+        if (!blobRow) return null;
+        return {
+          ...row,
+          blob_b64: uint8ArrayToBase64(new Uint8Array(blobRow.content_blob)),
+        };
+      }
+      return row;
+    });
+  }
+
+  // ==================== READS, CP0 OPERATOR LISTS, WAKE & EXPORT ====================
+
+  async getTaskById(taskId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const t = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM tasks WHERE id = ? LIMIT 1`, taskId).toArray()[0];
+      if (!t) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (principal.kind === "node") {
+        const mem = this.sql
+          .exec<{ node_id: string }>(
+            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+            t.project_id as string,
+            principal.nodeId
+          )
+          .toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      return { status: 200, body: t };
+    });
+  }
+
+  async listProjects(cursor?: string | null, limit = 20): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const safeLimit = Math.min(Math.max(1, limit), 100);
+      const cur = decodeCursor(cursor);
+      const rows = cur
+        ? this.sql
+            .exec<{ id: string; name: string; status: string; token_budget: number; token_reserved: number; token_used: number; artifact_bytes_used: number; created_at: string; updated_at: string }>(
+              `SELECT id, name, status, token_budget, token_reserved, token_used, artifact_bytes_used, created_at, updated_at
+               FROM projects
+               WHERE (created_at < ? OR (created_at = ? AND id < ?))
+               ORDER BY created_at DESC, id DESC LIMIT ?`,
+              cur.createdAt,
+              cur.createdAt,
+              cur.id,
+              safeLimit + 1
+            )
+            .toArray()
+        : this.sql
+            .exec<{ id: string; name: string; status: string; token_budget: number; token_reserved: number; token_used: number; artifact_bytes_used: number; created_at: string; updated_at: string }>(
+              `SELECT id, name, status, token_budget, token_reserved, token_used, artifact_bytes_used, created_at, updated_at
+               FROM projects
+               ORDER BY created_at DESC, id DESC LIMIT ?`,
+              safeLimit + 1
+            )
+            .toArray();
+      const hasMore = rows.length > safeLimit;
+      const items = rows.slice(0, safeLimit);
+      const last = items[items.length - 1];
+      return {
+        status: 200,
+        body: {
+          items,
+          next_cursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
+        },
+      };
+    });
+  }
+
+  async listApprovals(cursor?: string | null, limit = 20, statusFilter = "pending"): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const safeLimit = Math.min(Math.max(1, limit), 100);
+      const cur = decodeCursor(cursor);
+      const rows = cur
+        ? this.sql
+            .exec<{ id: string; project_id: string; task_id: string; action: string; scope: string; status: string; requested_by: string; expires_at: string; created_at: string }>(
+              `SELECT id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at
+               FROM approvals
+               WHERE status = ? AND (expires_at > ? OR (expires_at = ? AND id > ?))
+               ORDER BY expires_at ASC, id ASC LIMIT ?`,
+              statusFilter,
+              cur.createdAt,
+              cur.createdAt,
+              cur.id,
+              safeLimit + 1
+            )
+            .toArray()
+        : this.sql
+            .exec<{ id: string; project_id: string; task_id: string; action: string; scope: string; status: string; requested_by: string; expires_at: string; created_at: string }>(
+              `SELECT id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at
+               FROM approvals
+               WHERE status = ?
+               ORDER BY expires_at ASC, id ASC LIMIT ?`,
+              statusFilter,
+              safeLimit + 1
+            )
+            .toArray();
+      const hasMore = rows.length > safeLimit;
+      const items = rows.slice(0, safeLimit);
+      const last = items[items.length - 1];
+      return {
+        status: 200,
+        body: {
+          items,
+          next_cursor: hasMore && last ? encodeApprovalCursor(last.expires_at, last.id) : null,
+        },
+      };
+    });
+  }
+
+  async listTasks(cursor?: string | null, limit = 20, projectId?: string | null, statusFilter?: string | null): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const safeLimit = Math.min(Math.max(1, limit), 100);
+      const cur = decodeCursor(cursor);
+      const conditions: string[] = [];
+      const args: unknown[] = [];
+
+      if (projectId) {
+        conditions.push("project_id = ?");
+        args.push(projectId);
+      }
+      if (statusFilter === "active") {
+        conditions.push("status IN ('queued', 'accepted', 'running', 'waiting_approval')");
+      } else if (statusFilter) {
+        conditions.push("status = ?");
+        args.push(statusFilter);
+      }
+      if (cur) {
+        conditions.push("(created_at < ? OR (created_at = ? AND id < ?))");
+        args.push(cur.createdAt, cur.createdAt, cur.id);
+      }
+      const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      args.push(safeLimit + 1);
+
+      const rows = this.sql
+        .exec<{ id: string; project_id: string; target_role: string; assigned_node_id: string | null; status: string; priority: number; objective: string; fencing_token: number; created_at: string; updated_at: string }>(
+          `SELECT id, project_id, target_role, assigned_node_id, status, priority, objective, fencing_token, created_at, updated_at
+           FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+          ...args
+        )
+        .toArray();
+
+      const hasMore = rows.length > safeLimit;
+      const items = rows.slice(0, safeLimit);
+      const last = items[items.length - 1];
+      return {
+        status: 200,
+        body: {
+          items,
+          next_cursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
+        },
+      };
+    });
+  }
+
+  async listArtifacts(cursor?: string | null, limit = 20, projectId?: string | null, taskId?: string | null): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const safeLimit = Math.min(Math.max(1, limit), 100);
+      const cur = decodeCursor(cursor);
+      const conditions: string[] = [];
+      const args: unknown[] = [];
+
+      if (projectId) {
+        conditions.push("project_id = ?");
+        args.push(projectId);
+      }
+      if (taskId) {
+        conditions.push("task_id = ?");
+        args.push(taskId);
+      }
+      if (cur) {
+        conditions.push("(created_at < ? OR (created_at = ? AND id < ?))");
+        args.push(cur.createdAt, cur.createdAt, cur.id);
+      }
+      const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      args.push(safeLimit + 1);
+
+      const rows = this.sql
+        .exec<{ id: string; project_id: string; task_id: string; node_id: string; kind: string; title: string; version: number; mime_type: string; storage_backend: string; sha256: string; size_bytes: number; summary: string; created_at: string }>(
+          `SELECT id, project_id, task_id, node_id, kind, title, version, mime_type, storage_backend, sha256, size_bytes, summary, created_at
+           FROM artifacts ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+          ...args
+        )
+        .toArray();
+
+      const hasMore = rows.length > safeLimit;
+      const items = rows.slice(0, safeLimit);
+      const last = items[items.length - 1];
+      return {
+        status: 200,
+        body: {
+          items,
+          next_cursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
+        },
+      };
+    });
+  }
+
+  async flushMetrics(): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const flushed = this.flushRoutineMetricsSync(nowIso);
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync();
+      return { status: 200, body: { flushed_events: flushed, flushed_at: nowIso } };
+    });
+  }
+
+  async getWakeEpoch(role: string): Promise<{ epoch: number; updated_at: string }> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<{ epoch: number; updated_at: string }>(`SELECT epoch, updated_at FROM wake_epochs WHERE role = ? LIMIT 1`, role)
+        .toArray()[0];
+      return row ?? { epoch: 1, updated_at: nowRfc3339() };
+    });
+  }
+
+  async getDashboardSummary(): Promise<{ etag: string; payload: Record<string, any> }> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      this.flushRoutineMetricsSync(nowIso);
+      const since24h = addSecondsRfc3339(nowIso, -86400);
+
+      const pendingCount = this.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM approvals WHERE status = 'pending'`)
+        .one().cnt;
+      const pendingApprovals = this.sql
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at
+           FROM approvals WHERE status = 'pending' ORDER BY expires_at ASC LIMIT 10`
+        )
+        .toArray();
+
+      const rawEvents = this.sql
+        .exec<{ id: string; task_id: string; node_id: string | null; operator_id: string | null; event_type: string; detail_json: string; created_at: string }>(
+          `SELECT id, task_id, node_id, operator_id, event_type, detail_json, created_at
+           FROM task_events ORDER BY created_at DESC LIMIT 80`
+        )
+        .toArray();
+      const actionableEvents = rawEvents.filter((e) => isActionableTaskEvent(e.event_type)).slice(0, 50);
+
+      const routineMetrics = this.sql
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT node_id, bucket_hour, claim_empty, claim_busy, claim_hit, heartbeat, updated_at
+           FROM node_routine_metrics WHERE bucket_hour >= ? ORDER BY bucket_hour DESC`,
+          since24h
+        )
+        .toArray();
+
+      const nodes = this.sql
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT id, role, status, protocol_version, skill_version, quota_state, last_seen_at, cooldown_until
+           FROM nodes ORDER BY id ASC`
+        )
+        .toArray();
+
+      const epochRow = this.sql
+        .exec<{ epoch: number }>(`SELECT epoch FROM wake_epochs WHERE role = '__dashboard__' LIMIT 1`)
+        .toArray()[0];
+
+      const etag = `"dash-e${epochRow?.epoch ?? 1}-p${pendingCount}-ev${actionableEvents.length}"`;
+
+      return {
+        etag,
+        payload: {
+          pending_approvals_count: pendingCount,
+          pending_approvals: pendingApprovals,
+          actionable_events: actionableEvents,
+          routine_metrics: routineMetrics,
+          nodes,
+          generated_at: nowIso,
+        },
+      };
+    });
+  }
+
+  async exportSnapshot(): Promise<Record<string, any>> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      this.flushRoutineMetricsSync(nowIso);
+      const tables = [
+        "projects",
+        "nodes",
+        "operators",
+        "project_nodes",
+        "tasks",
+        "task_events",
+        "node_routine_metrics",
+        "artifacts",
+        "approvals",
+        "wake_epochs",
+        "memory_entries",
+        "memory_relations",
+        "memory_feedback",
+        "vector_sync_outbox",
+        "memory_audit_log",
+      ];
+      const data: Record<string, unknown[]> = {};
+      for (const tbl of tables) {
+        data[tbl] = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM ${tbl}`).toArray();
+      }
+      return {
+        version: "5.5.5",
+        exported_at: nowIso,
+        tables: data,
+      };
+    });
+  }
+
+  // ==================== GLOBAL VECTOR MEMORY v1.2 ====================
+
+  async proposeMemory(
+    principal: AuthPrincipal,
+    input: {
+      project_id?: string | null;
+      workstream: string;
+      scope: "project" | "shared_skill";
+      memory_type: string;
+      title: string;
+      summary_compact: string;
+      content: string;
+      source_task_id?: string | null;
+      source_artifact_id?: string | null;
+      confidence: number;
+      valid_until?: string | null;
+      revalidate_at?: string | null;
+    },
+    contentHash: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const targetProjectId = input.scope === "shared_skill" ? null : input.project_id ?? null;
+
+      if (input.scope === "project" && !targetProjectId) {
+        return { status: 400, body: { error: "PROJECT_ID_REQUIRED" } };
+      }
+
+      if (principal.kind === "node") {
+        if (!input.source_task_id) {
+          return { status: 400, body: { error: "SOURCE_TASK_ID_REQUIRED" } };
+        }
+        if (targetProjectId) {
+          const mem = this.sql
+            .exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, targetProjectId, principal.nodeId)
+            .toArray()[0];
+          if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        }
+      }
+
+      // Check duplicate via content_hash
+      const dup = targetProjectId
+        ? this.sql
+            .exec<{ id: string; status: string }>(
+              `SELECT id, status FROM memory_entries
+               WHERE project_id = ? AND scope = ? AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
+              targetProjectId,
+              input.scope,
+              contentHash
+            )
+            .toArray()[0]
+        : this.sql
+            .exec<{ id: string; status: string }>(
+              `SELECT id, status FROM memory_entries
+               WHERE project_id IS NULL AND scope = 'shared_skill' AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
+              contentHash
+            )
+            .toArray()[0];
+
+      if (dup) {
+        return {
+          status: 200,
+          body: {
+            memory_id: dup.id,
+            status: dup.status,
+            resolution_hint: "duplicate",
+            related_active: [],
+          },
+        };
+      }
+
+      const relatedActive = targetProjectId
+        ? this.sql
+            .exec<{ id: string; title: string; summary_compact: string }>(
+              `SELECT id, title, summary_compact FROM memory_entries
+               WHERE project_id = ? AND workstream = ? AND status = 'active'
+               ORDER BY updated_at DESC LIMIT 5`,
+              targetProjectId,
+              input.workstream
+            )
+            .toArray()
+        : [];
+
+      const memId = uid("mem");
+      const candExp = addSecondsRfc3339(nowIso, 7 * 86400);
+
+      this.sql.exec(
+        `INSERT INTO memory_entries (
+           id, project_id, workstream, scope, memory_type, title, summary_compact,
+           content, content_hash, source_task_id, source_artifact_id, author_node_id,
+           confidence, status, valid_from, valid_until, revalidate_at, candidate_expires_at,
+           index_status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?, ?, 'pending', ?, ?)`,
+        memId,
+        targetProjectId,
+        input.workstream,
+        input.scope,
+        input.memory_type,
+        input.title,
+        input.summary_compact,
+        input.content,
+        contentHash,
+        input.source_task_id ?? null,
+        input.source_artifact_id ?? null,
+        principal.kind === "node" ? principal.nodeId : null,
+        input.confidence,
+        nowIso,
+        input.valid_until ?? null,
+        input.revalidate_at ?? null,
+        candExp,
+        nowIso,
+        nowIso
+      );
+
+      this.sql.exec(
+        `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+         VALUES (?, ?, ?, ?, 'proposed', '{}', ?)`,
+        uid("maud"),
+        memId,
+        principal.kind,
+        principal.kind === "node" ? principal.nodeId : principal.operatorId,
+        nowIso
+      );
+      this.recomputeNextAlarmSync();
+
+      const hint = relatedActive.length > 0 ? "supersede" : "new";
+      return {
+        status: 201,
+        body: {
+          memory_id: memId,
+          status: "candidate",
+          candidate_expires_at: candExp,
+          resolution_hint: hint,
+          related_active: relatedActive,
+        },
+      };
+    });
+  }
+
+  async promoteMemory(
+    memoryId: string,
+    principal: AuthPrincipal,
+    input: { scope?: "project" | "shared_skill"; valid_until?: string | null; revalidate_at?: string | null }
+  ): Promise<DoHttpResult> {
+    if (principal.kind === "node" && principal.role !== "planner") {
+      return { status: 403, body: { error: "PLANNER_OR_OPERATOR_REQUIRED" } };
+    }
+
+    const res = this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const row = this.sql
+        .exec<{
+          id: string;
+          project_id: string | null;
+          workstream: string;
+          scope: "project" | "shared_skill";
+          memory_type: string;
+          title: string;
+          summary_compact: string;
+          content: string;
+          status: string;
+        }>(`SELECT id, project_id, workstream, scope, memory_type, title, summary_compact, content, status FROM memory_entries WHERE id = ? LIMIT 1`, memoryId)
+        .toArray()[0];
+
+      if (!row) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (row.status !== "candidate") {
+        return { status: 409, body: { error: "MEMORY_NOT_CANDIDATE", status: row.status } };
+      }
+
+      const targetScope = input.scope ?? row.scope;
+      let targetProjectId = row.project_id;
+
+      if (targetScope === "shared_skill") {
+        const projNames = this.sql
+          .exec<{ name: string }>(`SELECT name FROM projects`)
+          .toArray()
+          .map((p) => p.name);
+        const combined = `${row.title}\n${row.summary_compact}\n${row.content}`;
+        const check = validateSharedSkillSanitization(combined, projNames);
+        if (!check.ok) {
+          return { status: 422, body: { error: "SHARED_SKILL_NOT_GENERIC", reason: check.reason } };
+        }
+        targetProjectId = null;
+      }
+
+      const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+      this.sql.exec(
+        `UPDATE memory_entries
+         SET scope = ?,
+             project_id = ?,
+             status = 'active',
+             promoted_by = ?,
+             valid_until = COALESCE(?, valid_until),
+             revalidate_at = COALESCE(?, revalidate_at),
+             candidate_expires_at = NULL,
+             embedding_model = '@cf/baai/bge-m3',
+             embedding_version = 'v1',
+             embedding_dims = 1024,
+             index_status = 'pending',
+             updated_at = ?
+         WHERE id = ? AND status = 'candidate'`,
+        targetScope,
+        targetProjectId,
+        actorId,
+        input.valid_until ?? null,
+        input.revalidate_at ?? null,
+        nowIso,
+        memoryId
+      );
+
+      this.sql.exec(`DELETE FROM memory_fts WHERE memory_id = ?`, memoryId);
+      this.sql.exec(
+        `INSERT INTO memory_fts (memory_id, memory_type, title, workstream, summary_compact, content)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        memoryId,
+        row.memory_type,
+        row.title,
+        row.workstream,
+        row.summary_compact,
+        row.content
+      );
+
+      this.sql.exec(
+        `INSERT INTO vector_sync_outbox (id, memory_id, operation, status, attempt_count, next_retry_at, created_at, updated_at)
+         VALUES (?, ?, 'upsert', 'pending', 0, ?, ?, ?)`,
+        uid("out"),
+        memoryId,
+        nowIso,
+        nowIso,
+        nowIso
+      );
+
+      this.sql.exec(
+        `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+         VALUES (?, ?, ?, ?, 'promoted', '{}', ?)`,
+        uid("maud"),
+        memoryId,
+        principal.kind,
+        actorId,
+        nowIso
+      );
+      this.recomputeNextAlarmSync();
+
+      return {
+        status: 200,
+        body: { memory_id: memoryId, status: "active", scope: targetScope, project_id: targetProjectId },
+      };
+    });
+
+    if (res.status === 200) {
+      await this.processVectorOutboxOnce();
+    }
+    return res;
+  }
+
+  async supersedeMemory(
+    oldMemoryId: string,
+    newMemoryId: string,
+    principal: AuthPrincipal,
+    reason?: string
+  ): Promise<DoHttpResult> {
+    if (principal.kind === "node" && principal.role !== "planner") {
+      return { status: 403, body: { error: "PLANNER_OR_OPERATOR_REQUIRED" } };
+    }
+    const res = this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const oldRow = this.sql.exec<{ id: string; status: string }>(`SELECT id, status FROM memory_entries WHERE id = ?`, oldMemoryId).toArray()[0];
+      const newRow = this.sql.exec<{ id: string }>(`SELECT id FROM memory_entries WHERE id = ?`, newMemoryId).toArray()[0];
+      if (!oldRow || !newRow) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+
+      const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+      this.sql.exec(
+        `UPDATE memory_entries SET status = 'superseded', superseded_by_id = ?, index_status = 'delete_pending', updated_at = ? WHERE id = ?`,
+        newMemoryId,
+        nowIso,
+        oldMemoryId
+      );
+      this.sql.exec(`DELETE FROM memory_fts WHERE memory_id = ?`, oldMemoryId);
+      this.sql.exec(
+        `INSERT OR IGNORE INTO memory_relations (id, from_memory_id, to_memory_id, relation_type, created_by, created_at)
+         VALUES (?, ?, ?, 'supersedes', ?, ?)`,
+        uid("rel"),
+        newMemoryId,
+        oldMemoryId,
+        actorId,
+        nowIso
+      );
+      this.sql.exec(
+        `INSERT INTO vector_sync_outbox (id, memory_id, operation, status, attempt_count, next_retry_at, created_at, updated_at)
+         VALUES (?, ?, 'delete', 'pending', 0, ?, ?, ?)`,
+        uid("out"),
+        oldMemoryId,
+        nowIso,
+        nowIso,
+        nowIso
+      );
+      this.sql.exec(
+        `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+         VALUES (?, ?, ?, ?, 'superseded', ?, ?)`,
+        uid("maud"),
+        oldMemoryId,
+        principal.kind,
+        actorId,
+        JSON.stringify({ superseded_by_id: newMemoryId, reason: reason ?? "" }),
+        nowIso
+      );
+      this.recomputeNextAlarmSync();
+      return { status: 200, body: { memory_id: oldMemoryId, status: "superseded", superseded_by_id: newMemoryId } };
+    });
+
+    if (res.status === 200) await this.processVectorOutboxOnce();
+    return res;
+  }
+
+  async revokeMemory(memoryId: string, operatorId: string): Promise<DoHttpResult> {
+    const res = this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const row = this.sql.exec<{ id: string }>(`SELECT id FROM memory_entries WHERE id = ? LIMIT 1`, memoryId).toArray()[0];
+      if (!row) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+
+      this.sql.exec(
+        `UPDATE memory_entries SET status = 'revoked', index_status = 'delete_pending', updated_at = ? WHERE id = ?`,
+        nowIso,
+        memoryId
+      );
+      this.sql.exec(`DELETE FROM memory_fts WHERE memory_id = ?`, memoryId);
+      this.sql.exec(
+        `INSERT INTO vector_sync_outbox (id, memory_id, operation, status, attempt_count, next_retry_at, created_at, updated_at)
+         VALUES (?, ?, 'delete', 'pending', 0, ?, ?, ?)`,
+        uid("out"),
+        memoryId,
+        nowIso,
+        nowIso,
+        nowIso
+      );
+      this.sql.exec(
+        `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+         VALUES (?, ?, 'operator', ?, 'revoked', '{}', ?)`,
+        uid("maud"),
+        memoryId,
+        operatorId,
+        nowIso
+      );
+      this.recomputeNextAlarmSync();
+      return { status: 200, body: { memory_id: memoryId, status: "revoked" } };
+    });
+
+    if (res.status === 200) await this.processVectorOutboxOnce();
+    return res;
+  }
+
+  async feedbackMemory(
+    memoryId: string,
+    principal: AuthPrincipal,
+    taskId: string,
+    outcome: "helped_task" | "unused" | "rejected_qa" | "caused_error",
+    note: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const mem = this.sql.exec<{ id: string }>(`SELECT id FROM memory_entries WHERE id = ? LIMIT 1`, memoryId).toArray()[0];
+      if (!mem) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+      const delta =
+        outcome === "helped_task" ? 0.25 : outcome === "unused" ? 0.0 : outcome === "rejected_qa" ? -0.25 : -0.5;
+
+      this.sql.exec(
+        `INSERT INTO memory_feedback (id, memory_id, task_id, actor_id, outcome, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        uid("fb"),
+        memoryId,
+        taskId,
+        actorId,
+        outcome,
+        note,
+        nowIso
+      );
+      this.sql.exec(
+        `UPDATE memory_entries SET usefulness_score = usefulness_score + ?, usage_count = usage_count + 1, updated_at = ? WHERE id = ?`,
+        delta,
+        nowIso,
+        memoryId
+      );
+      this.sql.exec(
+        `INSERT INTO memory_audit_log (id, memory_id, actor_type, actor_id, action, detail_json, created_at)
+         VALUES (?, ?, ?, ?, 'feedback_recorded', ?, ?)`,
+        uid("maud"),
+        memoryId,
+        principal.kind,
+        actorId,
+        JSON.stringify({ outcome, delta }),
+        nowIso
+      );
+      return { status: 200, body: { memory_id: memoryId, outcome, delta } };
+    });
+  }
+
+  async createMemoryRelation(
+    principal: AuthPrincipal,
+    fromMemoryId: string,
+    toMemoryId: string,
+    relationType: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+      const id = uid("rel");
+      this.sql.exec(
+        `INSERT OR IGNORE INTO memory_relations (id, from_memory_id, to_memory_id, relation_type, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        id,
+        fromMemoryId,
+        toMemoryId,
+        relationType,
+        actorId,
+        nowIso
+      );
+      return { status: 201, body: { id, from_memory_id: fromMemoryId, to_memory_id: toMemoryId, relation_type: relationType } };
+    });
+  }
+
+  async getMemoryById(memoryId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<Record<string, SqlStorageValue>>(`SELECT * FROM memory_entries WHERE id = ? LIMIT 1`, memoryId)
+        .toArray()[0];
+      if (!row) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (principal.kind === "node" && row.project_id) {
+        const mem = this.sql
+          .exec<{ node_id: string }>(
+            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`,
+            row.project_id as string,
+            principal.nodeId
+          )
+          .toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      return { status: 200, body: row };
+    });
+  }
+
+  async searchMemory(
+    principal: AuthPrincipal,
+    input: {
+      project_id: string;
+      query: string;
+      workstream?: string;
+      include_shared_skill: boolean;
+      top_k: number;
+      detail_level: "compact" | "full";
+    }
+  ): Promise<DoHttpResult> {
+    // 1. Check project membership synchronously
+    const authErr = this.ctx.storage.transactionSync(() => {
+      if (principal.kind === "node") {
+        const mem = this.sql
+          .exec<{ node_id: string }>(
+            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`,
+            input.project_id,
+            principal.nodeId
+          )
+          .toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      return null;
+    });
+    if (authErr) return authErr;
+
+    // 2. Optional Vectorize semantic query OUTSIDE transactionSync
+    const vecScores = new Map<string, number>();
+    const searchMode = this.env.MEMORY_SEARCH_MODE ?? "fts5";
+    const indexReady = this.env.VECTORIZE_INDEX_READY === "true";
+
+    if (searchMode === "vectorize" && indexReady && this.env.AI && this.env.MEMORY_VECTORIZE) {
+      try {
+        const aiRes = (await this.env.AI.run("@cf/baai/bge-m3", { text: [input.query] })) as {
+          data?: number[][];
+        };
+        const vec = aiRes.data?.[0];
+        if (vec && vec.length > 0) {
+          const matches = await this.env.MEMORY_VECTORIZE.query(vec, {
+            topK: input.top_k * 3,
+            filter: { status: "active" },
+          });
+          for (const m of matches.matches) {
+            vecScores.set(m.id, m.score);
+          }
+        }
+      } catch {
+        // Fallback smoothly to FTS5 BM25
+      }
+    }
+
+    // 3. FTS5 + SQLite DO authoritative re-verification & reranking inside transactionSync
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const nowMs = parseRfc3339Ms(nowIso);
+      const ftsQ = ftsEscapeQuery(input.query);
+      const ftsScores = new Map<string, number>();
+
+      if (ftsQ) {
+        const ftsRows = this.sql
+          .exec<{ memory_id: string; rank_score: number }>(
+            `SELECT memory_id, -bm25(memory_fts) AS rank_score
+             FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?`,
+            ftsQ,
+            input.top_k * 4
+          )
+          .toArray();
+        for (const r of ftsRows) {
+          ftsScores.set(r.memory_id, Math.max(0.1, r.rank_score));
+        }
+      }
+
+      const candidateIds = Array.from(new Set([...ftsScores.keys(), ...vecScores.keys()]));
+      let activeRows: Array<{
+        id: string;
+        project_id: string | null;
+        workstream: string;
+        scope: string;
+        memory_type: string;
+        title: string;
+        summary_compact: string;
+        content: string;
+        confidence: number;
+        usefulness_score: number;
+        revalidate_at: string | null;
+        updated_at: string;
+      }> = [];
+
+      if (candidateIds.length > 0) {
+        const placeholders = candidateIds.map(() => "?").join(",");
+        activeRows = this.sql
+          .exec<{
+            id: string;
+            project_id: string | null;
+            workstream: string;
+            scope: string;
+            memory_type: string;
+            title: string;
+            summary_compact: string;
+            content: string;
+            confidence: number;
+            usefulness_score: number;
+            revalidate_at: string | null;
+            updated_at: string;
+          }>(
+            `SELECT id, project_id, workstream, scope, memory_type, title, summary_compact,
+                    content, confidence, usefulness_score, revalidate_at, updated_at
+             FROM memory_entries
+             WHERE id IN (${placeholders})
+               AND status = 'active'
+               AND (valid_until IS NULL OR valid_until > ?)
+               AND ((scope = 'project' AND project_id = ?) OR (? = 1 AND scope = 'shared_skill' AND project_id IS NULL))`,
+            ...candidateIds,
+            nowIso,
+            input.project_id,
+            input.include_shared_skill ? 1 : 0
+          )
+          .toArray();
+      }
+
+      // Fallback LIKE scan when FTS tokenization doesn't match short words
+      if (activeRows.length === 0) {
+        const likePat = `%${input.query.trim().slice(0, 40)}%`;
+        activeRows = this.sql
+          .exec<{
+            id: string;
+            project_id: string | null;
+            workstream: string;
+            scope: string;
+            memory_type: string;
+            title: string;
+            summary_compact: string;
+            content: string;
+            confidence: number;
+            usefulness_score: number;
+            revalidate_at: string | null;
+            updated_at: string;
+          }>(
+            `SELECT id, project_id, workstream, scope, memory_type, title, summary_compact,
+                    content, confidence, usefulness_score, revalidate_at, updated_at
+             FROM memory_entries
+             WHERE status = 'active'
+               AND (valid_until IS NULL OR valid_until > ?)
+               AND ((scope = 'project' AND project_id = ?) OR (? = 1 AND scope = 'shared_skill' AND project_id IS NULL))
+               AND (title LIKE ? OR summary_compact LIKE ? OR content LIKE ?)
+             ORDER BY updated_at DESC LIMIT ?`,
+            nowIso,
+            input.project_id,
+            input.include_shared_skill ? 1 : 0,
+            likePat,
+            likePat,
+            likePat,
+            input.top_k
+          )
+          .toArray();
+      }
+
+      const scored = activeRows
+        .map((r) => {
+          const v = vecScores.get(r.id) ?? 0;
+          const f = ftsScores.get(r.id) ?? 0.2;
+          const needsReval = r.revalidate_at ? parseRfc3339Ms(r.revalidate_at) <= nowMs : false;
+          const revalPenalty = needsReval ? -0.25 : 0;
+          const workstreamBoost = input.workstream && r.workstream === input.workstream ? 0.2 : 0;
+          const score = v * 1.5 + f + r.confidence * 0.4 + r.usefulness_score * 0.3 + workstreamBoost + revalPenalty;
+          const conflictRel = this.sql
+            .exec<{ cnt: number }>(
+              `SELECT COUNT(*) AS cnt FROM memory_relations WHERE (from_memory_id = ? OR to_memory_id = ?) AND relation_type = 'contradicts'`,
+              r.id,
+              r.id
+            )
+            .one().cnt;
+
+          return {
+            id: r.id,
+            scope: r.scope,
+            workstream: r.workstream,
+            memory_type: r.memory_type,
+            title: r.title,
+            summary_compact: r.summary_compact,
+            ...(input.detail_level === "full" ? { content: r.content } : {}),
+            score: Number(score.toFixed(4)),
+            advisory_only: true,
+            needs_revalidation: needsReval,
+            conflict_warning: conflictRel > 0,
+            is_negative_warning: r.memory_type === "failure",
+          };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, input.top_k);
+
+      return {
+        status: 200,
+        body: {
+          advisory_only: true,
+          search_mode: searchMode,
+          items: scored,
+        },
+      };
+    });
+  }
+
+  async processVectorOutboxOnce(): Promise<{ processed: number }> {
+    const dueRows = this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      return this.sql
+        .exec<{
+          id: string;
+          memory_id: string;
+          operation: "upsert" | "delete";
+          attempt_count: number;
+        }>(
+          `SELECT id, memory_id, operation, attempt_count FROM vector_sync_outbox
+           WHERE status = 'pending' AND next_retry_at <= ?
+           ORDER BY next_retry_at ASC LIMIT 10`,
+          nowIso
+        )
+        .toArray();
+    });
+
+    if (dueRows.length === 0) return { processed: 0 };
+
+    const searchMode = this.env.MEMORY_SEARCH_MODE ?? "fts5";
+    const indexReady = this.env.VECTORIZE_INDEX_READY === "true";
+
+    for (const row of dueRows) {
+      // Guard metadata index readiness for Vectorize upserts
+      if (row.operation === "upsert" && searchMode === "vectorize" && !indexReady) {
+        this.ctx.storage.transactionSync(() => {
+          const nowIso = nowRfc3339();
+          this.sql.exec(
+            `UPDATE vector_sync_outbox SET status = 'failed', last_error = 'VECTORIZE_METADATA_INDEX_NOT_READY', updated_at = ? WHERE id = ?`,
+            nowIso,
+            row.id
+          );
+          this.sql.exec(
+            `UPDATE memory_entries SET index_status = 'failed', updated_at = ? WHERE id = ?`,
+            nowIso,
+            row.memory_id
+          );
+        });
+        continue;
+      }
+
+      if (searchMode !== "vectorize" || !this.env.MEMORY_VECTORIZE || !this.env.AI) {
+        // Phase 0 FTS5 mode: mark outbox completed cleanly
+        this.ctx.storage.transactionSync(() => {
+          const nowIso = nowRfc3339();
+          const mem = this.sql.exec<{ status: string }>(`SELECT status FROM memory_entries WHERE id = ?`, row.memory_id).toArray()[0];
+          const finalIndexStatus = mem?.status === "active" && row.operation === "upsert" ? "indexed" : "deleted";
+          this.sql.exec(`UPDATE vector_sync_outbox SET status = 'completed', updated_at = ? WHERE id = ?`, nowIso, row.id);
+          this.sql.exec(`UPDATE memory_entries SET index_status = ?, updated_at = ? WHERE id = ?`, finalIndexStatus, nowIso, row.memory_id);
+        });
+        continue;
+      }
+
+      // Async embedding & Vectorize I/O OUTSIDE transactionSync
+      try {
+        if (row.operation === "delete") {
+          await this.env.MEMORY_VECTORIZE.deleteByIds([row.memory_id]);
+          this.ctx.storage.transactionSync(() => {
+            const nowIso = nowRfc3339();
+            this.sql.exec(`UPDATE vector_sync_outbox SET status = 'completed', updated_at = ? WHERE id = ?`, nowIso, row.id);
+            this.sql.exec(`UPDATE memory_entries SET index_status = 'deleted', updated_at = ? WHERE id = ?`, nowIso, row.memory_id);
+          });
+        } else {
+          const memData = this.ctx.storage.transactionSync(() => {
+            return this.sql
+              .exec<{ project_id: string | null; scope: string; status: string; title: string; summary_compact: string }>(
+                `SELECT project_id, scope, status, title, summary_compact FROM memory_entries WHERE id = ? LIMIT 1`,
+                row.memory_id
+              )
+              .toArray()[0];
+          });
+
+          if (!memData || memData.status !== "active") {
+            await this.env.MEMORY_VECTORIZE.deleteByIds([row.memory_id]);
+            this.ctx.storage.transactionSync(() => {
+              const nowIso = nowRfc3339();
+              this.sql.exec(`UPDATE vector_sync_outbox SET status = 'completed', updated_at = ? WHERE id = ?`, nowIso, row.id);
+              this.sql.exec(`UPDATE memory_entries SET index_status = 'deleted', updated_at = ? WHERE id = ?`, nowIso, row.memory_id);
+            });
+            continue;
+          }
+
+          const aiRes = (await this.env.AI.run("@cf/baai/bge-m3", {
+            text: [`${memData.title}\n${memData.summary_compact}`],
+          })) as { data?: number[][] };
+          const vec = aiRes.data?.[0];
+          if (!vec) throw new Error("EMPTY_EMBEDDING");
+
+          await this.env.MEMORY_VECTORIZE.upsert([
+            {
+              id: row.memory_id,
+              values: vec,
+              metadata: {
+                project_id: memData.project_id ?? "__shared__",
+                scope: memData.scope,
+                status: memData.status,
+              },
+            },
+          ]);
+
+          // Race check: did memory get revoked/superseded while async embed/upsert ran?
+          let needsDelete = false;
+          this.ctx.storage.transactionSync(() => {
+            const nowIso = nowRfc3339();
+            const latest = this.sql.exec<{ status: string }>(`SELECT status FROM memory_entries WHERE id = ?`, row.memory_id).toArray()[0];
+            if (!latest || latest.status !== "active") {
+              needsDelete = true;
+              this.sql.exec(`UPDATE vector_sync_outbox SET operation = 'delete', status = 'pending', next_retry_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, row.id);
+            } else {
+              this.sql.exec(`UPDATE vector_sync_outbox SET status = 'completed', updated_at = ? WHERE id = ?`, nowIso, row.id);
+              this.sql.exec(`UPDATE memory_entries SET index_status = 'indexed', updated_at = ? WHERE id = ?`, nowIso, row.memory_id);
+            }
+          });
+          if (needsDelete) {
+            await this.env.MEMORY_VECTORIZE.deleteByIds([row.memory_id]);
+            this.ctx.storage.transactionSync(() => {
+              const nowIso = nowRfc3339();
+              this.sql.exec(`UPDATE vector_sync_outbox SET status = 'completed', updated_at = ? WHERE id = ?`, nowIso, row.id);
+              this.sql.exec(`UPDATE memory_entries SET index_status = 'deleted', updated_at = ? WHERE id = ?`, nowIso, row.memory_id);
+            });
+          }
+        }
+      } catch (err) {
+        this.ctx.storage.transactionSync(() => {
+          const nowIso = nowRfc3339();
+          const nextAttempt = row.attempt_count + 1;
+          const retryIso = addSecondsRfc3339(nowIso, Math.min(300, 5 * 2 ** nextAttempt));
+          this.sql.exec(
+            `UPDATE vector_sync_outbox SET attempt_count = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+            nextAttempt,
+            retryIso,
+            String(err).slice(0, 300),
+            nowIso,
+            row.id
+          );
+          this.recomputeNextAlarmSync();
+        });
+      }
+    }
+
+    return { processed: dueRows.length };
+  }
+}

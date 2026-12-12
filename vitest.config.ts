@@ -1,0 +1,27 @@
+import path from "node:path";
+import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+
+export default defineWorkersConfig({
+  resolve: {
+    alias: {
+      "@musehub/protocol": path.resolve(__dirname, "packages/protocol/src/index.ts"),
+    },
+  },
+  test: {
+    poolOptions: {
+      workers: {
+        wrangler: { configPath: "./wrangler.test.toml" },
+        miniflare: {
+          bindings: {
+            ARTIFACT_STORAGE_MODE: "phase0_do",
+            MEMORY_SEARCH_MODE: "fts5",
+            VECTORIZE_INDEX_READY: "false",
+            MUSEHUB_BOOTSTRAP_TOKEN: "test-bootstrap-token-32chars-minimum",
+            MUSEHUB_ARTIFACT_SIGNING_SECRET: "test-artifact-signing-secret-32chars-min",
+            MUSEHUB_ARTIFACT_SIGNING_SECRET_PREV: "prev-artifact-signing-secret-32chars-min",
+          },
+        },
+      },
+    },
+  },
+});

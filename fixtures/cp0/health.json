@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "version": "5.5.5",
+  "capabilities": {
+    "artifact_storage_mode": "phase0_do",
+    "memory_search_mode": "fts5",
+    "vectorize_index_ready": false,
+    "max_artifact_bytes": 2097152,
+    "allowed_artifact_mimes": [
+      "text/markdown",
+      "text/plain",
+      "application/json",
+      "text/csv"
+    ]
+  }
+}

@@ -1,0 +1,338 @@
+openapi: 3.1.0
+info:
+  title: MuseHub Control Plane API
+  version: 5.5.5
+  description: >
+    Authenticated HTTPS Control Plane for MuseHub Custom Connectors, Orchestrator,
+    and Android Operator Console (CP0 contract).
+servers:
+  - url: https://musehub-control-plane.workers.dev
+security:
+  - BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BootstrapToken:
+      type: apiKey
+      in: header
+      name: X-Bootstrap-Token
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        field: { type: string }
+        message: { type: string }
+    HealthResponse:
+      type: object
+      required: [ok, version, capabilities]
+      properties:
+        ok: { type: boolean }
+        version: { type: string }
+        capabilities:
+          type: object
+          properties:
+            artifact_storage_mode: { type: string, enum: [phase0_do, r2] }
+            memory_search_mode: { type: string, enum: [fts5, vectorize] }
+            vectorize_index_ready: { type: boolean }
+            max_artifact_bytes: { type: integer }
+            allowed_artifact_mimes:
+              type: array
+              items: { type: string }
+    CreateTaskRequest:
+      type: object
+      required: [project_id, target_role, objective]
+      properties:
+        project_id: { type: string }
+        parent_task_id: { type: [string, "null"] }
+        idempotency_key: { type: string }
+        target_role: { type: string, enum: [planner, research, architecture, qa, failover] }
+        objective: { type: string }
+        context: { type: object, additionalProperties: true }
+        acceptance: { type: array, items: { type: string } }
+        constraints: { type: array, items: { type: string } }
+        output_limit_words: { type: integer, default: 800 }
+        token_budget: { type: integer, default: 0 }
+        lease_duration_secs: { type: integer, default: 900 }
+        max_runtime_secs: { type: integer, default: 3600 }
+        side_effect_risk: { type: string, enum: [none, low, medium, high], default: none }
+        priority: { type: integer, default: 50 }
+        allow_cache: { type: boolean, default: false }
+        cache_ttl_secs: { type: integer, default: 3600 }
+        available_at: { type: string, format: date-time }
+        deadline_at: { type: string, format: date-time }
+paths:
+  /v1/health:
+    get:
+      summary: Health & capabilities discovery
+      security: []
+      responses:
+        "200":
+          description: Service capabilities
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+  /v1/admin/seed-mvp:
+    post:
+      summary: Bootstrap initial MVP operator, nodes, and default project
+      security:
+        - BootstrapToken: []
+      responses:
+        "200": { description: Already seeded or seeded }
+        "201": { description: Seeded }
+        "401": { description: Unauthorized }
+  /v1/admin/nodes/{nodeId}/rotate-key:
+    post:
+      summary: Rotate a node API key (Operator only)
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: New node API key }
+        "403": { description: Operator auth required }
+  /v1/admin/export:
+    get:
+      summary: Export full SQLite snapshot (Operator only)
+      responses:
+        "200": { description: JSON snapshot }
+  /v1/wake/{role}:
+    get:
+      summary: Poll wake epoch for a role with ETag support
+      parameters:
+        - name: role
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Current wake epoch }
+        "304": { description: Not modified }
+  /v1/tasks:
+    get:
+      summary: List tasks (Operator only)
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer }
+      responses:
+        "200": { description: Paginated task list }
+    post:
+      summary: Create a task (Operator or planner node)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTaskRequest" }
+      responses:
+        "201": { description: Created task }
+        "200": { description: Idempotent or cached task }
+        "422": { description: Secret detected by PolicyGate }
+  /v1/tasks/{taskId}:
+    get:
+      summary: Get task detail
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Task detail }
+  /v1/nodes/{nodeId}/claim:
+    post:
+      summary: Atomically claim next eligible task for node
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Claimed task or idle }
+        "409": { description: Node already busy }
+        "429": { description: Node in quota cooldown }
+  /v1/tasks/{taskId}/heartbeat:
+    post:
+      summary: Extend task lease
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Lease extended }
+        "409": { description: Stale fencing token or invalid state }
+  /v1/tasks/{taskId}/complete:
+    post:
+      summary: Complete task idempotently with canonical result hash
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Task completed }
+        "409": { description: Result conflict or stale lease }
+  /v1/tasks/{taskId}/fail:
+    post:
+      summary: Fail task and optionally trigger quota cooldown
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Task failed }
+  /v1/approvals/{approvalId}/decide:
+    post:
+      summary: Approve or reject pending approval gate (Operator only)
+      parameters:
+        - name: approvalId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Decision recorded }
+  /v1/artifacts:
+    get:
+      summary: List artifacts (Operator only)
+      responses:
+        "200": { description: Paginated artifacts }
+    post:
+      summary: Upload artifact (Phase 0 DO BLOB or Production R2)
+      responses:
+        "201": { description: Artifact stored }
+        "413": { description: Artifact too large }
+        "415": { description: Unsupported media type }
+  /v1/artifacts/{artifactId}:
+    get:
+      summary: Get artifact metadata and HMAC signed download URL
+      parameters:
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Artifact metadata + download URL }
+  /v1/artifacts/{artifactId}/download:
+    get:
+      summary: Download artifact via HMAC signed URL
+      security: []
+      parameters:
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: exp
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: sig
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Artifact binary stream }
+        "403": { description: Expired or invalid HMAC signature }
+  /v1/projects:
+    get:
+      summary: List projects (Operator only)
+      responses:
+        "200": { description: Paginated project list }
+  /v1/approvals:
+    get:
+      summary: List approvals (Operator only)
+      responses:
+        "200": { description: Paginated approval list }
+  /v1/dashboard/summary:
+    get:
+      summary: Get operator dashboard summary with ETag
+      responses:
+        "200": { description: Summary metrics }
+        "304": { description: Not modified }
+  /v1/dashboard/flush-metrics:
+    post:
+      summary: Flush coalesced node routine metrics to SQLite (Operator only)
+      responses:
+        "200": { description: Metrics flushed }
+  /v1/memory/propose:
+    post:
+      summary: Propose a candidate memory entry
+      responses:
+        "201": { description: Candidate memory created }
+        "422": { description: Secret detected }
+  /v1/memory/{memoryId}/promote:
+    post:
+      summary: Promote candidate memory to active
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Memory promoted }
+  /v1/memory/{memoryId}/supersede:
+    post:
+      summary: Supersede an active memory with a newer entry
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Memory superseded }
+  /v1/memory/{memoryId}/revoke:
+    post:
+      summary: Revoke a memory entry (Operator only)
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Memory revoked }
+  /v1/memory/{memoryId}/feedback:
+    post:
+      summary: Record usefulness feedback on a memory entry
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Feedback recorded }
+  /v1/memory/relations:
+    post:
+      summary: Create typed relation edge between two memories
+      responses:
+        "201": { description: Relation created }
+  /v1/memory/search:
+    post:
+      summary: Hybrid search across active project & shared_skill memories
+      responses:
+        "200": { description: Ranked memory hits }
+  /v1/memory/{memoryId}:
+    get:
+      summary: Retrieve a single memory entry
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Memory entry }

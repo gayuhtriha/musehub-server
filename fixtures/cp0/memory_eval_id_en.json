@@ -1,0 +1,166 @@
+{
+  "version": "1.0",
+  "description": "16 bilingual Indonesian-English memory retrieval evaluation cases for MuseHub Global Vector Memory v1.2",
+  "cases": [
+    {
+      "id": "eval_01",
+      "workstream": "backend",
+      "scope": "project",
+      "title": "Aturan transactionSync Anti-Interleaving",
+      "summary_compact": "Semua await hashing, R2, AI, dan Vectorize wajib di luar transactionSync.",
+      "content": "Cloudflare Durable Object bersifat single-threaded tetapi request bisa menyisip saat await. Jangan pernah menaruh await di dalam this.ctx.storage.transactionSync.",
+      "query_id": "aturan transactionSync agar tidak interleaving",
+      "query_en": "Durable Object transactionSync await anti-interleaving rule"
+    },
+    {
+      "id": "eval_02",
+      "workstream": "security",
+      "scope": "shared_skill",
+      "title": "Pemindaian Secret Linear Single-Pass",
+      "summary_compact": "Hindari regex backtracking eksponensial pada Worker Free Tier 10 ms.",
+      "content": "Gunakan scanner single-pass O(n) untuk mendeteksi prefix sk-, ghp_, mh_n_, dan header Authorization tanpa risiko ReDoS.",
+      "query_id": "scanner secret linear bebas ReDoS",
+      "query_en": "single-pass linear secret redaction avoid catastrophic backtracking"
+    },
+    {
+      "id": "eval_03",
+      "workstream": "storage",
+      "scope": "project",
+      "title": "Batas Artefak Fase 0 SQLite BLOB",
+      "summary_compact": "Fase 0 membatasi artefak 2 MB dengan MIME teks saja.",
+      "content": "Saat ARTIFACT_STORAGE_MODE=phase0_do, ukuran maksimal 2097152 byte dan hanya menerima text/markdown, text/plain, application/json, text/csv.",
+      "query_id": "batas ukuran artefak fase 0",
+      "query_en": "phase0_do artifact max size and allowed MIME types"
+    },
+    {
+      "id": "eval_04",
+      "workstream": "orchestration",
+      "scope": "project",
+      "title": "Fencing Token dan Lease Grace 60 Detik",
+      "summary_compact": "Setiap claim menaikkan fencing_token monoton dan menambah grace 60 detik.",
+      "content": "Heartbeat atau complete dengan fencing_token lama ditolak 409 STALE_FENCING_TOKEN. Sweeper menunggu lease_expires_at + 60s sebelum requeue.",
+      "query_id": "fencing token dan masa tenggang lease",
+      "query_en": "monotonically increasing fencing token and 60s lease grace"
+    },
+    {
+      "id": "eval_05",
+      "workstream": "orchestration",
+      "scope": "project",
+      "title": "Idempotency Complete Sebelum Cek Expiry",
+      "summary_compact": "Retry complete dengan result_hash identik mengembalikan 200 idempotent.",
+      "content": "Jika node mengirim ulang POST /complete dengan result_hash sama setelah task done, server wajib mengembalikan 200 idempotent:true; jika hash beda, 409 result_conflict.",
+      "query_id": "idempotensi complete dan konflik hasil",
+      "query_en": "complete task idempotency result_hash check before expiry"
+    },
+    {
+      "id": "eval_06",
+      "workstream": "billing",
+      "scope": "project",
+      "title": "Reservasi Anggaran Token Proyek Atomik",
+      "summary_compact": "Claim memesan token_budget, complete mengembalikan selisih.",
+      "content": "token_reserved bertambah saat claim dan berkurang saat complete/fail/expire. token_used bertambah sesuai actual_token_used secara atomik.",
+      "query_id": "reservasi budget token saat claim",
+      "query_en": "atomic token budget reservation and release on complete"
+    },
+    {
+      "id": "eval_07",
+      "workstream": "memory",
+      "scope": "shared_skill",
+      "title": "Indeks Metadata Vectorize Wajib Sebelum Upsert",
+      "summary_compact": "Buat metadata index project_id, scope, status sebelum upsert pertama.",
+      "content": "Cloudflare Vectorize V2 mengabaikan filter pada vektor yang di-upsert sebelum metadata index dibuat.",
+      "query_id": "syarat metadata index vectorize sebelum upsert",
+      "query_en": "Vectorize create metadata index before upserting vectors"
+    },
+    {
+      "id": "eval_08",
+      "workstream": "android",
+      "scope": "project",
+      "title": "Kontrak CP0 Dashboard ETag dan Cursor",
+      "summary_compact": "Operator Android memakai ETag pada summary dan wake polling.",
+      "content": "GET /v1/dashboard/summary dan GET /v1/wake/:role mengembalikan header ETag serta mendukung If-None-Match 304 untuk hemat kuota.",
+      "query_id": "polling wake ETag 304 untuk Android",
+      "query_en": "CP0 dashboard summary ETag 304 Not Modified"
+    },
+    {
+      "id": "eval_09",
+      "workstream": "security",
+      "scope": "project",
+      "title": "Rotasi Kunci Node dan Dual Secret HMAC",
+      "summary_compact": "Verifikasi unduhan artefak mendukung secret aktif dan secret_prev.",
+      "content": "MUSEHUB_ARTIFACT_SIGNING_SECRET_PREV menjaga tautan unduhan yang baru diterbitkan tetap valid selama rotasi kunci.",
+      "query_id": "rotasi secret HMAC unduhan artefak",
+      "query_en": "dual HMAC secret rotation for artifact download links"
+    },
+    {
+      "id": "eval_10",
+      "workstream": "security",
+      "scope": "shared_skill",
+      "title": "Pemisahan Role Operator dan Node",
+      "summary_compact": "Kunci node mh_n_ ditolak 403 OPERATOR_AUTH_REQUIRED di rute operator.",
+      "content": "Operator memakai prefix mh_op_ dan node memakai mh_n_. Endpoint /v1/projects dan /v1/approvals/:id/decide hanya untuk operator.",
+      "query_id": "pemisahan otorisasi operator dan node",
+      "query_en": "operator vs node key separation 403 OPERATOR_AUTH_REQUIRED"
+    },
+    {
+      "id": "eval_11",
+      "workstream": "orchestration",
+      "scope": "project",
+      "title": "Approval Gate Risiko Tinggi",
+      "summary_compact": "Task side_effect_risk high masuk status awaiting_approval.",
+      "content": "Node tidak bisa mengklaim task awaiting_approval sampai operator memanggil POST /v1/approvals/:id/decide dengan approve.",
+      "query_id": "persetujuan operator untuk task berisiko tinggi",
+      "query_en": "high side_effect_risk awaiting_approval operator decision"
+    },
+    {
+      "id": "eval_12",
+      "workstream": "performance",
+      "scope": "shared_skill",
+      "title": "Coalesced Routine Metrics Buffer",
+      "summary_compact": "Metrik rutin ditampung di memori DO dan di-flush berkala.",
+      "content": "claim_empty, claim_busy, claim_hit, dan heartbeat di-buffer di DO hingga 100 event atau 60 detik guna menghemat CPU dan SQLite write.",
+      "query_id": "buffer metrik rutin agar hemat CPU",
+      "query_en": "coalesced node_routine_metrics flush 100 events 60s"
+    },
+    {
+      "id": "eval_13",
+      "workstream": "security",
+      "scope": "shared_skill",
+      "title": "Larangan Kredensial di Query String",
+      "summary_compact": "Parameter lease_token, api_key, token, authorization di URL ditolak 400.",
+      "content": "Middleware global menolak query param sensitif dengan 400 SECRET_IN_QUERY_STRING agar tidak tercatat di log akses.",
+      "query_id": "blokir token atau api_key di query string",
+      "query_en": "reject lease_token or api_key in URL query string 400"
+    },
+    {
+      "id": "eval_14",
+      "workstream": "cloudflare",
+      "scope": "shared_skill",
+      "title": "Nonaktifkan Bot Fight Mode di Zona API",
+      "summary_compact": "Bot Fight Mode memblokir request non-browser connector dan Android.",
+      "content": "Pastikan Bot Fight Mode dimatikan atau di-skip untuk path /v1/* di Cloudflare WAF agar request API tidak terkena 403.",
+      "query_id": "masalah Bot Fight Mode Cloudflare API",
+      "query_en": "disable Cloudflare Bot Fight Mode on API zone"
+    },
+    {
+      "id": "eval_15",
+      "workstream": "memory",
+      "scope": "project",
+      "title": "Promosi dan Supersede Memori oleh Planner",
+      "summary_compact": "Worker hanya mengusulkan candidate, planner mempromosikan ke active.",
+      "content": "Memori baru berstatus candidate dan tidak muncul di search sampai dipromosikan oleh planner/operator. Memori usang diganti via supersede.",
+      "query_id": "alur candidate menjadi active dan supersede memori",
+      "query_en": "promote candidate memory to active and supersede old entry"
+    },
+    {
+      "id": "eval_16",
+      "workstream": "orchestration",
+      "scope": "project",
+      "title": "Sweeper Alarm DO Batas 25 Item",
+      "summary_compact": "DO alarm memproses maksimal 25 item overdue per eksekusi.",
+      "content": "Jika masih ada item overdue tersisa, alarm menjadwalkan ulang Date.now() + 100 ms agar eksekusi tetap di bawah batas CPU.",
+      "query_id": "batas batch alarm sweeper 25 item",
+      "query_en": "DO alarm sweeper max 25 items and reschedule 100ms"
+    }
+  ]
+}

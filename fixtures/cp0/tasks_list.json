@@ -1,0 +1,17 @@
+{
+  "items": [
+    {
+      "id": "tsk_001",
+      "project_id": "prj_default",
+      "target_role": "research",
+      "status": "queued",
+      "objective": "Audit API contract",
+      "side_effect_risk": "none",
+      "priority": 50,
+      "fencing_token": 0,
+      "created_at": "2026-12-12T14:00:00Z",
+      "updated_at": "2026-12-12T14:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}

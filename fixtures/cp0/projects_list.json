@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "id": "prj_default",
+      "name": "MuseHub Default Project",
+      "status": "active",
+      "token_budget_total": 1000000,
+      "token_used": 12500,
+      "token_reserved": 2000,
+      "artifact_bytes_used": 4096,
+      "created_at": "2026-12-12T14:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}

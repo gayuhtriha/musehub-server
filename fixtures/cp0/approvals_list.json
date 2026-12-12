@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "id": "apr_001",
+      "project_id": "prj_default",
+      "task_id": "tsk_001",
+      "status": "pending",
+      "side_effect_risk": "high",
+      "requested_by": "CTR-01",
+      "expires_at": "2026-12-12T15:00:00Z",
+      "created_at": "2026-12-12T14:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}

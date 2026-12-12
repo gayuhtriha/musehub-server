@@ -1,0 +1,108 @@
+{
+  "version": "cp0-1.0",
+  "canonical_context": {
+    "input_a": {
+      "project_id": "prj_default",
+      "target_role": "research",
+      "objective": "Audit CP0 contract",
+      "context": {
+        "z": 999999999999123,
+        "a": null,
+        "nested": {
+          "b": "Halo 🚀",
+          "a": "line1\nline2\t\u0007ctrl"
+        }
+      },
+      "acceptance": [
+        "Check RFC3339",
+        "Verify HMAC"
+      ],
+      "constraints": [
+        "No secrets"
+      ]
+    },
+    "input_b_reordered": {
+      "constraints": [
+        "No secrets"
+      ],
+      "acceptance": [
+        "Check RFC3339",
+        "Verify HMAC"
+      ],
+      "context": {
+        "nested": {
+          "a": "line1\nline2\t\u0007ctrl",
+          "b": "Halo 🚀"
+        },
+        "a": null,
+        "z": 999999999999123
+      },
+      "objective": "Audit CP0 contract",
+      "target_role": "research",
+      "project_id": "prj_default"
+    },
+    "expected_sha256": "5fde2d30bacee431d2ce29253eefab2d02933429492241a1bc0a27cb7c0dafc0",
+    "hashes_match": true
+  },
+  "canonical_result": {
+    "input_a": {
+      "summary": "Audit selesai 🚀",
+      "metrics": {
+        "tokens": 120,
+        "ok": true,
+        "empty": null
+      }
+    },
+    "input_b_reordered": {
+      "metrics": {
+        "empty": null,
+        "ok": true,
+        "tokens": 120
+      },
+      "summary": "Audit selesai 🚀"
+    },
+    "expected_sha256": "682cbed97fba1069bd5d6e9f9cf9a992e3c8b5b71f3cb67397c49a33764097d9",
+    "hashes_match": true
+  },
+  "redact_secrets": [
+    {
+      "name": "multiline_and_url_encoded",
+      "input": "Authorization: Bearer sk-proj-abc1234567890xyz\nbackup=ghp_1234567890abcdefghij%20done",
+      "expected": "[REDACTED_CREDENTIAL]\nbackup=[REDACTED_SECRET] done"
+    },
+    {
+      "name": "musehub_node_key",
+      "input": "nodeKey=mh_n_12345678_secretvalue9876543210",
+      "expected": "nodeKey=[REDACTED_SECRET]"
+    }
+  ],
+  "task_event_types": [
+    "created",
+    "claim_hit",
+    "approval_decided",
+    "completed",
+    "failed",
+    "timeout",
+    "quota_cooldown",
+    "lease_expired",
+    "failover",
+    "dead_letter",
+    "waiting_approval",
+    "approval_expired",
+    "policy_blocked",
+    "budget_exceeded"
+  ],
+  "rfc3339_utc_boundary": {
+    "epoch_ms": 1797160800456,
+    "expected_utc": "2026-12-13T11:20:00Z"
+  },
+  "artifact_hmac": {
+    "artifact_id": "art_001",
+    "project_id": "prj_default",
+    "exp_epoch": 1800000000,
+    "active_secret": "test-signing-secret-active-v1",
+    "prev_secret": "test-signing-secret-prev-v0",
+    "sig_active": "1dd7541c65e328de7e967ee939c27a4d3c8e833897517921969006dcc948bdb4",
+    "sig_prev": "6b9d270cf7cb7d67126f4195d02ba41f263d44eedf41ddc77fa85eaf53124cdb"
+  }
+}

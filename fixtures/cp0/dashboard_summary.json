@@ -1,0 +1,27 @@
+{
+  "projects_active": 1,
+  "approvals_pending": 1,
+  "tasks_by_status": {
+    "queued": 2,
+    "leased": 1,
+    "done": 4
+  },
+  "nodes": [
+    {
+      "id": "CTR-01",
+      "role": "planner",
+      "status": "idle"
+    },
+    {
+      "id": "CTR-02",
+      "role": "research",
+      "status": "active"
+    },
+    {
+      "id": "CTR-05",
+      "role": "architecture",
+      "status": "idle"
+    }
+  ],
+  "generated_at": "2026-12-12T14:30:00Z"
+}

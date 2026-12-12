@@ -1,0 +1,19 @@
+{
+  "items": [
+    {
+      "id": "art_001",
+      "project_id": "prj_default",
+      "task_id": "tsk_001",
+      "node_id": "CTR-02",
+      "kind": "report",
+      "title": "audit-summary.md",
+      "version": 1,
+      "mime_type": "text/markdown",
+      "storage_backend": "do_blob",
+      "size_bytes": 1024,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "created_at": "2026-12-12T14:10:00Z"
+    }
+  ],
+  "next_cursor": null
+}

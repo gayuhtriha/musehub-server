@@ -1,0 +1,36 @@
+{
+  "unauthorized": {
+    "error": "UNAUTHORIZED"
+  },
+  "operator_auth_required": {
+    "error": "OPERATOR_AUTH_REQUIRED"
+  },
+  "secret_in_query_string": {
+    "error": "SECRET_IN_QUERY_STRING",
+    "param": "token"
+  },
+  "secret_detected": {
+    "error": "SECRET_DETECTED",
+    "field": "objective"
+  },
+  "node_busy": {
+    "error": "node_busy"
+  },
+  "stale_fencing_token": {
+    "error": "STALE_FENCING_TOKEN"
+  },
+  "result_conflict": {
+    "error": "result_conflict"
+  },
+  "artifact_too_large_phase0": {
+    "error": "ARTIFACT_TOO_LARGE_PHASE0",
+    "max_bytes": 2097152
+  },
+  "unsupported_media_type_phase0": {
+    "error": "UNSUPPORTED_MEDIA_TYPE_PHASE0",
+    "mime_type": "application/pdf"
+  },
+  "rate_limit_exceeded": {
+    "error": "RATE_LIMIT_EXCEEDED"
+  }
+}
