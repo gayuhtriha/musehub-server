@@ -405,6 +405,8 @@ def cmd_heartbeat(args: argparse.Namespace) -> int:
                 "fencing_token": lease["fencing_token"],
                 "extend_secs": args.extend_secs,
                 **({"progress_note": args.note} if args.note else {}),
+                **({"phase": args.phase} if getattr(args, "phase", None) else {}),
+                **({"progress_pct": args.progress_pct} if getattr(args, "progress_pct", None) is not None else {}),
             },
         )
         if status != 200:
@@ -805,6 +807,41 @@ def cmd_api(args: argparse.Namespace) -> int:
     )
     return 1
 
+def cmd_batch_status(args: argparse.Namespace) -> int:
+    api_url, _node_id, node_key, _state_dir = get_config()
+    task_ids = [t.strip() for t in args.task_ids.split(",") if t.strip()]
+    if not task_ids:
+        sys.stderr.write("At least one task_id is required\n")
+        return 1
+    body: dict[str, Any] = {
+        "task_ids": task_ids,
+        "include_artifacts": bool(args.include_artifacts),
+    }
+    if args.run_id:
+        body["run_id"] = args.run_id
+    status, resp = http_json("POST", f"{api_url}/v1/tasks/batch-status", node_key=node_key, body=body)
+    if status != 200:
+        sys.stderr.write(json.dumps({"error": "batch_status_failed", "status": status, "detail": resp}) + "\n")
+        return 1
+    print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+    return 0
+
+
+def cmd_validate_caption(args: argparse.Namespace) -> int:
+    text = Path(args.file).read_text(encoding="utf-8") if args.file else (args.text or "")
+    words = [w for w in text.strip().split() if w]
+    count = len(words)
+    ok = count <= args.max_words
+    out = {
+        "valid": ok,
+        "word_count": count,
+        "max_words": args.max_words,
+        "overflow_words": max(0, count - args.max_words),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0 if ok else 2
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     _, node_id, _, state_dir = get_config()
     store = CheckpointStore(state_dir, node_id)
@@ -828,6 +865,19 @@ def build_parser() -> argparse.ArgumentParser:
     hb = sub.add_parser("heartbeat", help="Extend active task lease")
     hb.add_argument("--extend-secs", type=int, default=900)
     hb.add_argument("--note", default=None)
+    hb.add_argument("--phase", default=None, help="Optional async phase e.g. rendering, uploading")
+    hb.add_argument("--progress-pct", type=int, default=None, help="Optional progress percentage 0-100")
+
+    bs = sub.add_parser("batch-status", help="Fetch batch status for multiple task IDs")
+    bs.add_argument("--task-ids", required=True, help="Comma-separated task IDs")
+    bs.add_argument("--run-id", default=None, help="Optional run_id filter")
+    bs.add_argument("--include-artifacts", action="store_true")
+
+    vc = sub.add_parser("validate-caption", help="Guardrail check for caption word count (default <= 120 words)")
+    vc_g = vc.add_mutually_exclusive_group(required=True)
+    vc_g.add_argument("--text")
+    vc_g.add_argument("--file")
+    vc.add_argument("--max-words", type=int, default=120)
 
     comp = sub.add_parser("complete", help="Complete active task")
     g = comp.add_mutually_exclusive_group(required=True)
@@ -914,6 +964,8 @@ def main() -> int:
         "memory-search": cmd_memory_search,
         "memory-propose": cmd_memory_propose,
         "api": cmd_api,
+        "batch-status": cmd_batch_status,
+        "validate-caption": cmd_validate_caption,
         "status": cmd_status,
     }
     try:

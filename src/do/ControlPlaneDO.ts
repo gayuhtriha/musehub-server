@@ -190,9 +190,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
     const needsTasksRebuild =
       (tasksMeta?.sql?.includes("CHECK (target_role IN") ?? false) ||
       !(tasksMeta?.sql?.includes("'blocked'") ?? false) ||
-      !(tasksMeta?.sql?.includes("'approved'") ?? false);
+      !(tasksMeta?.sql?.includes("'approved'") ?? false) ||
+      !(tasksMeta?.sql?.includes("'superseded'") ?? false);
 
-    const needsEventsRebuild = !(eventsMeta?.sql?.includes("'qa_reviewed'") ?? false);
+    const needsEventsRebuild = !(eventsMeta?.sql?.includes("'qa_reviewed'") ?? false) || !(eventsMeta?.sql?.includes("'superseded'") ?? false);
 
     if (needsNodesRebuild || needsTasksRebuild || needsEventsRebuild) {
       this.ctx.storage.transactionSync(() => {
@@ -288,6 +289,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
               id TEXT PRIMARY KEY,
               project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
               mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+              run_id TEXT,
               parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
               idempotency_key TEXT UNIQUE,
               protocol_version INTEGER NOT NULL DEFAULT 1,
@@ -297,7 +299,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
               target_role TEXT NOT NULL,
               failover_eligible INTEGER NOT NULL DEFAULT 0,
               assigned_node_id TEXT REFERENCES nodes(id),
-              status TEXT NOT NULL CHECK (status IN ('blocked', 'queued', 'accepted', 'running', 'waiting_approval', 'completed', 'approved', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
+              status TEXT NOT NULL CHECK (status IN ('blocked', 'queued', 'accepted', 'running', 'waiting_approval', 'completed', 'approved', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled', 'superseded')),
               side_effect_risk TEXT NOT NULL CHECK (side_effect_risk IN ('none', 'external_read', 'external_write', 'irreversible')),
               priority INTEGER NOT NULL DEFAULT 50,
               objective TEXT NOT NULL,
@@ -350,7 +352,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
               task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
               node_id TEXT,
               operator_id TEXT,
-              event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled')),
+              event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled','superseded')),
               detail_json TEXT NOT NULL DEFAULT '{}',
               created_at TEXT NOT NULL
             );
@@ -367,7 +369,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           INSERT INTO project_nodes SELECT * FROM _mig_project_nodes;
           INSERT INTO node_routine_metrics SELECT * FROM _mig_node_routine_metrics;
           INSERT INTO tasks (
-            id, project_id, mission_id, parent_task_id, idempotency_key, protocol_version,
+            id, project_id, mission_id, run_id, parent_task_id, idempotency_key, protocol_version,
             context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
             assigned_node_id, status, side_effect_risk, priority, objective,
             context_json, acceptance_json, constraints_json, required_skills_json,
@@ -378,7 +380,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
             result_hash, result_json, available_at, deadline_at, created_at, updated_at
           )
           SELECT
-            id, project_id, ${sel("mission_id", "NULL")}, parent_task_id, idempotency_key, protocol_version,
+            id, project_id, ${sel("mission_id", "NULL")}, ${sel("run_id", "NULL")}, parent_task_id, idempotency_key, protocol_version,
             context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
             assigned_node_id, status, side_effect_risk, priority, objective,
             context_json, acceptance_json, constraints_json, ${sel("required_skills_json", "'[]'")},
@@ -429,8 +431,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
     }
     if (!postNodesCols.includes("scale_state")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN scale_state TEXT NOT NULL DEFAULT 'active';`);
 
+    const postMissionsCols = this.sql.exec<{ name: string }>(`PRAGMA table_info(missions)`).toArray().map((c) => c.name);
+    if (!postMissionsCols.includes("run_id")) this.sql.exec(`ALTER TABLE missions ADD COLUMN run_id TEXT;`);
+
     const postTasksCols = this.sql.exec<{ name: string }>(`PRAGMA table_info(tasks)`).toArray().map((c) => c.name);
     if (!postTasksCols.includes("mission_id")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL;`);
+    if (!postTasksCols.includes("run_id")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN run_id TEXT;`);
+    if (!artifactsCols.includes("run_id")) this.sql.exec(`ALTER TABLE artifacts ADD COLUMN run_id TEXT;`);
+    if (!memCols.includes("run_id")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN run_id TEXT;`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_run_id ON tasks(run_id, status, created_at DESC);`);
     if (!postTasksCols.includes("required_skills_json")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN required_skills_json TEXT NOT NULL DEFAULT '[]';`);
     if (!postTasksCols.includes("execution_method")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN execution_method TEXT NOT NULL DEFAULT 'NATIVE';`);
     if (!postTasksCols.includes("fallback_method")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN fallback_method TEXT;`);
@@ -1312,6 +1321,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     input: {
       project_id: string;
       mission_id?: string | null;
+      run_id?: string | null;
       parent_task_id?: string | null;
       idempotency_key?: string;
       target_role: NodeRole;
@@ -1330,7 +1340,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       cache_ttl_secs: number;
       available_at?: string;
       deadline_at?: string;
-      depends_on?: string[];
+      depends_on?: Array<string | { task_id: string; condition?: "completed" | "approved"; require_qa_approval?: boolean }>;
       required_skills?: string[];
       execution_method?: "NATIVE" | "EXTERNAL_API" | "BROWSER_AUTOMATION" | "LOCAL_RENDER";
       fallback_method?: "NATIVE" | "EXTERNAL_API" | "BROWSER_AUTOMATION" | "LOCAL_RENDER" | null;
@@ -1395,16 +1405,55 @@ export class ControlPlaneDO extends DurableObject<Env> {
         }
       }
 
-      const dependsOn = Array.from(new Set(input.depends_on ?? []));
+      const rawDeps = input.depends_on ?? [];
+      const depSpecsMap = new Map<string, { task_id: string; condition?: "completed" | "approved"; require_qa_approval?: boolean }>();
+      for (const raw of rawDeps) {
+        if (typeof raw === "string") {
+          if (!depSpecsMap.has(raw)) depSpecsMap.set(raw, { task_id: raw });
+        } else {
+          depSpecsMap.set(raw.task_id, raw);
+        }
+      }
+      const depSpecs = Array.from(depSpecsMap.values());
+      const dependsOn = depSpecs.map((d) => d.task_id);
       let hasUnsatisfiedDeps = false;
-      const depStatuses: Array<{ id: string; satisfied: boolean }> = [];
-      for (const depId of dependsOn) {
-        const depTask = this.sql.exec<{ id: string; project_id: string; status: string }>(`SELECT id, project_id, status FROM tasks WHERE id = ? LIMIT 1`, depId).toArray()[0];
+      const depStatuses: Array<{ id: string; requiredStatus: "completed" | "approved"; satisfied: boolean }> = [];
+      for (const spec of depSpecs) {
+        const depId = spec.task_id;
+        const depTask = this.sql.exec<{ id: string; project_id: string; target_role: string; context_json: string; status: string; qa_status: string; quality_score: number | null }>(
+          `SELECT id, project_id, target_role, context_json, status, qa_status, quality_score FROM tasks WHERE id = ? LIMIT 1`,
+          depId
+        ).toArray()[0];
         if (!depTask) return { status: 404, body: { error: "DEPENDENCY_TASK_NOT_FOUND", depends_on_task_id: depId } };
         if (depTask.project_id !== input.project_id) return { status: 400, body: { error: "CROSS_PROJECT_DEPENDENCY", depends_on_task_id: depId } };
-        const satisfied = depTask.status === "approved";
+        if (depTask.status === "cancelled" || depTask.status === "superseded") {
+          return { status: 409, body: { error: "DEPENDENCY_TASK_TERMINAL", depends_on_task_id: depId, status: depTask.status } };
+        }
+
+        let requiredStatus: "completed" | "approved";
+        if (spec.condition) {
+          requiredStatus = spec.condition;
+        } else if (spec.require_qa_approval !== undefined) {
+          requiredStatus = spec.require_qa_approval ? "approved" : "completed";
+        } else {
+          let upCtx: Record<string, unknown> = {};
+          try { upCtx = JSON.parse(depTask.context_json || "{}"); } catch {}
+          if (upCtx.require_qa_gate === false || upCtx.no_qa_gate === true || upCtx.stage === "ingestion" || upCtx.task_type === "ingestion") {
+            requiredStatus = "completed";
+          } else if (upCtx.require_qa_gate === true) {
+            requiredStatus = "approved";
+          } else if (input.target_role === "qa" || depTask.target_role === "planner" || depTask.target_role === "qa" || depTask.target_role === "ingestion") {
+            requiredStatus = "completed";
+          } else {
+            requiredStatus = "approved";
+          }
+        }
+
+        const satisfied = requiredStatus === "completed"
+          ? (depTask.status === "completed" || depTask.status === "approved")
+          : (depTask.status === "approved" && depTask.qa_status === "approved" && depTask.quality_score !== null);
         if (!satisfied) hasUnsatisfiedDeps = true;
-        depStatuses.push({ id: depId, satisfied });
+        depStatuses.push({ id: depId, requiredStatus, satisfied });
       }
 
       const taskId = uid("tsk");
@@ -1425,16 +1474,17 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       this.sql.exec(
         `INSERT INTO tasks (
-           id, project_id, mission_id, parent_task_id, idempotency_key, protocol_version,
+           id, project_id, mission_id, run_id, parent_task_id, idempotency_key, protocol_version,
            context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
            status, side_effect_risk, priority, objective, context_json, acceptance_json,
            constraints_json, required_skills_json, execution_method, fallback_method, fallback_config_json,
            output_limit_words, token_budget, max_token_budget, is_pilot, lease_duration_secs,
            max_runtime_secs, available_at, deadline_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         taskId,
         input.project_id,
         input.mission_id ?? null,
+        input.run_id ?? null,
         input.parent_task_id ?? null,
         input.idempotency_key ?? null,
         contextHash,
@@ -1467,9 +1517,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
       for (const dep of depStatuses) {
         this.sql.exec(
           `INSERT INTO task_dependencies (task_id, depends_on_task_id, required_status, satisfied, satisfied_at, created_at)
-           VALUES (?, ?, 'approved', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?)`,
           taskId,
           dep.id,
+          dep.requiredStatus,
           dep.satisfied ? 1 : 0,
           dep.satisfied ? nowIso : null,
           nowIso
@@ -1527,6 +1578,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         body: {
           task_id: taskId,
           mission_id: input.mission_id ?? null,
+          run_id: input.run_id ?? null,
           status: taskStatus,
           context_hash: contextHash,
           cache_hit: false,
@@ -1594,13 +1646,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const candidates = this.sql
         .exec<{
-          id: string; project_id: string; mission_id: string | null; target_role: NodeRole; objective: string;
+          id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: NodeRole; objective: string;
           context_json: string; acceptance_json: string; constraints_json: string; required_skills_json: string;
           execution_method: string; fallback_method: string | null; fallback_config_json: string;
           output_limit_words: number; token_budget: number; max_token_budget: number; is_pilot: number;
           lease_duration_secs: number; max_runtime_secs: number; started_at: string | null; deadline_at: string | null; fencing_token: number;
         }>(
-          `SELECT t.id, t.project_id, t.mission_id, t.target_role, t.objective, t.context_json,
+          `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_json,
                   t.acceptance_json, t.constraints_json, t.required_skills_json,
                   t.execution_method, t.fallback_method, t.fallback_config_json,
                   t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
@@ -1612,6 +1664,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
              AND t.available_at <= ?
              AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1))
              AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
+             AND NOT EXISTS (SELECT 1 FROM task_dependencies td WHERE td.task_id = t.id AND td.satisfied = 0)
+             AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))
            ORDER BY t.priority DESC, t.created_at ASC
            LIMIT 25`,
           nodeId, nowIso, authRole, authRole
@@ -1677,6 +1731,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           task_id: candidate.id,
           project_id: candidate.project_id,
           mission_id: candidate.mission_id,
+          run_id: candidate.run_id,
           role: candidate.target_role,
           fencing_token: nextFencing,
           lease_token: lease.token,
@@ -1771,7 +1826,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
     nodeId: string,
     fencingToken: number,
     leaseTokenHash: string,
-    extendSecs: number
+    extendSecs: number,
+    progressNote?: string,
+    phase?: string,
+    progressPct?: number
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const hasMore = this.reconcileOverdueItemsSync();
@@ -1836,8 +1894,77 @@ export class ControlPlaneDO extends DurableObject<Env> {
       this.bufferRoutineMetric(nodeId, "heartbeat", nowIso);
       this.recomputeNextAlarmSync(hasMore);
 
-      return { status: 200, body: { task_id: taskId, status: "running", lease_expires_at: nextExp } };
+      return { status: 200, body: { task_id: taskId, status: "running", lease_expires_at: nextExp, phase: phase ?? "in_progress", progress_pct: progressPct ?? null, progress_note: progressNote ?? null } };
     });
+  }
+
+  private satisfyDependenciesForUpstreamSync(
+    upstreamTaskId: string,
+    nowIso: string,
+    actor: { nodeId?: string | null; operatorId?: string | null },
+    qaApproved: boolean
+  ): string[] {
+    const impacted = this.sql
+      .exec<{ task_id: string; target_role: string; required_status: string }>(
+        `SELECT DISTINCT td.task_id, t.target_role, td.required_status
+         FROM task_dependencies td
+         JOIN tasks t ON t.id = td.task_id
+         WHERE td.depends_on_task_id = ? AND td.satisfied = 0`,
+        upstreamTaskId
+      )
+      .toArray();
+
+    const unblockedTaskIds: string[] = [];
+    for (const depRow of impacted) {
+      const canSatisfy = depRow.required_status === "completed" ? true : qaApproved;
+      if (!canSatisfy) continue;
+
+      this.sql.exec(
+        `UPDATE task_dependencies SET satisfied = 1, satisfied_at = ?
+         WHERE task_id = ? AND depends_on_task_id = ? AND satisfied = 0`,
+        nowIso,
+        depRow.task_id,
+        upstreamTaskId
+      );
+
+      const remaining = this.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM task_dependencies WHERE task_id = ? AND satisfied = 0`, depRow.task_id)
+        .one().cnt;
+
+      if (remaining === 0) {
+        const child = this.sql
+          .exec<{ id: string; project_id: string; status: string; target_role: string; side_effect_risk: string; objective: string }>(
+            `SELECT id, project_id, status, target_role, side_effect_risk, objective FROM tasks WHERE id = ? LIMIT 1`,
+            depRow.task_id
+          )
+          .toArray()[0];
+        if (child && child.status === "blocked") {
+          const needsApproval = child.side_effect_risk === "external_write" || child.side_effect_risk === "irreversible";
+          const unblockedStatus = needsApproval ? "waiting_approval" : "queued";
+          this.sql.exec(`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'blocked'`, unblockedStatus, nowIso, child.id);
+          if (needsApproval) {
+            const approvalId = uid("apr");
+            const expAt = addSecondsRfc3339(nowIso, 1800);
+            this.sql.exec(
+              `INSERT INTO approvals (id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+              approvalId, child.project_id, child.id, child.side_effect_risk, child.objective.slice(0, 120), actor.nodeId ?? actor.operatorId ?? "system", expAt, nowIso
+            );
+            insertTaskEventSync(this.sql, {
+              taskId: child.id, nodeId: actor.nodeId ?? null, operatorId: actor.operatorId ?? null,
+              eventType: "waiting_approval", detail: { approval_id: approvalId, expires_at: expAt }, nowIso,
+            });
+          } else {
+            bumpWakeEpochSync(this.sql, child.target_role, nowIso);
+          }
+          insertTaskEventSync(this.sql, {
+            taskId: child.id, nodeId: actor.nodeId ?? null, operatorId: actor.operatorId ?? null,
+            eventType: "dag_unblocked", detail: { unblocked_by_task_id: upstreamTaskId, next_status: unblockedStatus }, nowIso,
+          });
+          unblockedTaskIds.push(child.id);
+        }
+      }
+    }
+    return unblockedTaskIds;
   }
 
   async completeTask(
@@ -1855,6 +1982,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
         .exec<{
           id: string;
           project_id: string;
+          mission_id: string | null;
+          target_role: string;
           status: string;
           assigned_node_id: string | null;
           fencing_token: number;
@@ -1863,7 +1992,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           token_budget: number;
           result_hash: string | null;
         }>(
-          `SELECT id, project_id, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, token_budget, result_hash
+          `SELECT id, project_id, mission_id, target_role, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, token_budget, result_hash
            FROM tasks WHERE id = ? LIMIT 1`,
           taskId
         )
@@ -1952,6 +2081,77 @@ export class ControlPlaneDO extends DurableObject<Env> {
           nowIso,
         });
       }
+      const unblockedTaskIds: string[] = [];
+      let finalTaskStatus = "completed";
+      const qaWrittenBackTasks: string[] = [];
+
+      if (task.target_role === "qa") {
+        const resObj = safeJsonParse<Record<string, any>>(resultJson, {});
+        const rawDecision = String(resObj.decision ?? resObj.qa_decision ?? resObj.verdict ?? "").toUpperCase();
+        const rawScore = resObj.quality_score ?? resObj.score;
+        const parsedScore = typeof rawScore === "number" ? rawScore : (typeof rawScore === "string" && rawScore.trim() !== "" && Number.isFinite(Number(rawScore)) ? Number(rawScore) : null);
+        const minThreshold = typeof resObj.min_quality_threshold === "number" ? resObj.min_quality_threshold : 80.0;
+
+        if (rawDecision === "APPROVED" || rawDecision === "REJECTED" || rawDecision === "REVISION_REQUESTED") {
+          const explicitTarget = typeof resObj.reviewed_task_id === "string" ? resObj.reviewed_task_id : (typeof resObj.target_task_id === "string" ? resObj.target_task_id : null);
+          const upstreamTargets = explicitTarget
+            ? [explicitTarget]
+            : this.sql.exec<{ depends_on_task_id: string }>(`SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?`, taskId).toArray().map((r) => r.depends_on_task_id);
+
+          const isApproved = rawDecision === "APPROVED" && parsedScore !== null && parsedScore >= minThreshold;
+          const qaStatusVal = isApproved ? "approved" : (rawDecision === "REVISION_REQUESTED" ? "revision_requested" : "rejected");
+
+          if (isApproved) {
+            finalTaskStatus = "approved";
+            this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, taskId);
+          } else {
+            this.sql.exec(`UPDATE tasks SET qa_status = ?, quality_score = ?, updated_at = ? WHERE id = ?`, qaStatusVal, parsedScore, nowIso, taskId);
+          }
+
+          for (const targetId of upstreamTargets) {
+            const upTask = this.sql.exec<{ id: string; project_id: string; mission_id: string | null; target_role: string; status: string }>(
+              `SELECT id, project_id, mission_id, target_role, status FROM tasks WHERE id = ? LIMIT 1`,
+              targetId
+            ).toArray()[0];
+            if (!upTask) continue;
+
+            const reviewId = uid("qar");
+            this.sql.exec(
+              `INSERT INTO task_qa_reviews (id, project_id, mission_id, task_id, reviewer_node_id, decision, quality_score, rubric_json, notes, sample_artifact_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              reviewId, upTask.project_id, upTask.mission_id, upTask.id, nodeId, rawDecision,
+              parsedScore ?? 0, JSON.stringify(resObj.rubric ?? {}), String(resObj.notes ?? resObj.summary ?? ""), resObj.sample_artifact_id ?? null, nowIso
+            );
+
+            if (isApproved) {
+              this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
+              unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(upTask.id, nowIso, { nodeId }, true));
+            } else if (rawDecision === "REVISION_REQUESTED") {
+              this.sql.exec(
+                `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
+                parsedScore, nowIso, nowIso, upTask.id
+              );
+              bumpWakeEpochSync(this.sql, upTask.target_role, nowIso);
+            } else {
+              this.sql.exec(`UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
+            }
+
+            insertTaskEventSync(this.sql, {
+              taskId: upTask.id, nodeId, eventType: "qa_reviewed",
+              detail: { review_id: reviewId, qa_task_id: taskId, decision: rawDecision, quality_score: parsedScore, write_back: true }, nowIso,
+            });
+            qaWrittenBackTasks.push(upTask.id);
+          }
+
+          if (isApproved) {
+            unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(taskId, nowIso, { nodeId }, true));
+          }
+        }
+      } else {
+        // Producer task completed -> immediately unblock any downstream QA Gate tasks!
+        unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(taskId, nowIso, { nodeId }, false));
+      }
+
       bumpWakeEpochSync(this.sql, "planner", nowIso);
       bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
       this.recomputeNextAlarmSync(hasMore);
@@ -1960,9 +2160,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
         status: 200,
         body: {
           task_id: taskId,
-          status: "completed",
+          status: finalTaskStatus,
           result_hash: resultHash,
           budget_exceeded: budgetExceeded,
+          qa_written_back_tasks: qaWrittenBackTasks,
+          unblocked_task_ids: Array.from(new Set(unblockedTaskIds)),
         },
       };
     });
@@ -2134,44 +2336,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
         nextQaStatus = "approved";
         this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, input.quality_score, nowIso, taskId);
 
-        const impacted = this.sql.exec<{ task_id: string }>(`SELECT DISTINCT task_id FROM task_dependencies WHERE depends_on_task_id = ? AND satisfied = 0`, taskId).toArray();
-        this.sql.exec(`UPDATE task_dependencies SET satisfied = 1, satisfied_at = ? WHERE depends_on_task_id = ? AND satisfied = 0`, nowIso, taskId);
-
-        for (const depRow of impacted) {
-          const remaining = this.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM task_dependencies WHERE task_id = ? AND satisfied = 0`, depRow.task_id).one().cnt;
-          if (remaining === 0) {
-            const child = this.sql
-              .exec<{ id: string; project_id: string; status: string; target_role: string; side_effect_risk: string; objective: string }>(
-                `SELECT id, project_id, status, target_role, side_effect_risk, objective FROM tasks WHERE id = ? LIMIT 1`,
-                depRow.task_id
-              )
-              .toArray()[0];
-            if (child && child.status === "blocked") {
-              const needsApproval = child.side_effect_risk === "external_write" || child.side_effect_risk === "irreversible";
-              const unblockedStatus = needsApproval ? "waiting_approval" : "queued";
-              this.sql.exec(`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'blocked'`, unblockedStatus, nowIso, child.id);
-              if (needsApproval) {
-                const approvalId = uid("apr");
-                const expAt = addSecondsRfc3339(nowIso, 1800);
-                this.sql.exec(
-                  `INSERT INTO approvals (id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-                  approvalId, child.project_id, child.id, child.side_effect_risk, child.objective.slice(0, 120), reviewerId, expAt, nowIso
-                );
-                insertTaskEventSync(this.sql, {
-                  taskId: child.id, nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null,
-                  eventType: "waiting_approval", detail: { approval_id: approvalId, expires_at: expAt }, nowIso,
-                });
-              } else {
-                bumpWakeEpochSync(this.sql, child.target_role, nowIso);
-              }
-              insertTaskEventSync(this.sql, {
-                taskId: child.id, nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null,
-                eventType: "dag_unblocked", detail: { unblocked_by_task_id: taskId, next_status: unblockedStatus }, nowIso,
-              });
-              unblockedTaskIds.push(child.id);
-            }
-          }
-        }
+        unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(
+          taskId,
+          nowIso,
+          { nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null },
+          true
+        ));
       } else if (input.decision === "REVISION_REQUESTED") {
         nextStatus = "queued";
         nextQaStatus = "revision_requested";
@@ -2201,16 +2371,26 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async cancelTask(taskId: string, operatorId: string, input: { reason: string; release_node_lease: boolean }): Promise<DoHttpResult> {
+  async cancelTask(
+    taskId: string,
+    principal: AuthPrincipal,
+    input: { reason: string; release_node_lease: boolean; status?: "cancelled" | "superseded"; superseded_by_task_id?: string | null }
+  ): Promise<DoHttpResult> {
+    if (principal.kind === "node" && principal.role !== "planner") {
+      return { status: 403, body: { error: "PLANNER_OR_OPERATOR_REQUIRED" } };
+    }
     return this.ctx.storage.transactionSync(() => {
       const hasMore = this.reconcileOverdueItemsSync();
       const nowIso = nowRfc3339();
+      const targetStatus = input.status === "superseded" ? "superseded" : "cancelled";
       const task = this.sql.exec<{ id: string; project_id: string; status: string; assigned_node_id: string | null; reserved_tokens: number }>(
         `SELECT id, project_id, status, assigned_node_id, reserved_tokens FROM tasks WHERE id = ? LIMIT 1`, taskId
       ).toArray()[0];
 
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
-      if (task.status === "cancelled") return { status: 200, body: { task_id: taskId, status: "cancelled", idempotent_replay: true } };
+      if (task.status === "cancelled" || task.status === "superseded") {
+        return { status: 200, body: { task_id: taskId, status: task.status, idempotent_replay: true } };
+      }
       if (task.status === "approved") return { status: 409, body: { error: "TASK_ALREADY_APPROVED" } };
 
       if (task.reserved_tokens > 0) {
@@ -2219,12 +2399,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
       if (input.release_node_lease && task.assigned_node_id) {
         this.sql.exec(`UPDATE nodes SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'busy'`, nowIso, task.assigned_node_id);
       }
-      this.sql.exec(`UPDATE tasks SET status = 'cancelled', reserved_tokens = 0, lease_token_hash = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?`, nowIso, taskId);
-      insertTaskEventSync(this.sql, { taskId, operatorId, eventType: "cancelled", detail: { reason: input.reason, released_node_id: task.assigned_node_id }, nowIso });
+      this.sql.exec(`UPDATE tasks SET status = ?, reserved_tokens = 0, lease_token_hash = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?`, targetStatus, nowIso, taskId);
+      insertTaskEventSync(this.sql, {
+        taskId,
+        nodeId: principal.kind === "node" ? principal.nodeId : null,
+        operatorId: principal.kind === "operator" ? principal.operatorId : null,
+        eventType: targetStatus,
+        detail: { reason: input.reason, released_node_id: task.assigned_node_id, superseded_by_task_id: input.superseded_by_task_id ?? null },
+        nowIso,
+      });
       bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
       this.recomputeNextAlarmSync(hasMore);
 
-      return { status: 200, body: { task_id: taskId, status: "cancelled", released_node_id: task.assigned_node_id, reason: input.reason } };
+      return { status: 200, body: { task_id: taskId, status: targetStatus, released_node_id: task.assigned_node_id, reason: input.reason } };
     });
   }
 
@@ -2352,6 +2539,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     artifactId: string;
     projectId: string;
     taskId: string;
+    runId?: string | null;
     nodeId: string;
     kind: string;
     title: string;
@@ -2368,14 +2556,17 @@ export class ControlPlaneDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
       try {
+        const taskRow = this.sql.exec<{ run_id: string | null }>(`SELECT run_id FROM tasks WHERE id = ? LIMIT 1`, params.taskId).toArray()[0];
+        const effectiveRunId = params.runId ?? taskRow?.run_id ?? null;
         this.sql.exec(
           `INSERT INTO artifacts (
-             id, project_id, task_id, node_id, kind, title, version, mime_type,
+             id, project_id, task_id, run_id, node_id, kind, title, version, mime_type,
              storage_backend, storage_key, sha256, size_bytes, summary, expires_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params.artifactId,
           params.projectId,
           params.taskId,
+          effectiveRunId,
           params.nodeId,
           params.kind,
           params.title,
@@ -2500,6 +2691,60 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
   // ==================== READS, CP0 OPERATOR LISTS, WAKE & EXPORT ====================
 
+  private getTaskDependenciesMetaSync(taskId: string, taskStatus: string): {
+    depends_on: Array<{
+      upstream_task_id: string;
+      upstream_status: string;
+      upstream_qa_status: string;
+      condition: string;
+      satisfied: boolean;
+      satisfied_at: string | null;
+    }>;
+    blocked_reason: string | null;
+  } {
+    const depRows = this.sql
+      .exec<{
+        depends_on_task_id: string;
+        required_status: string;
+        satisfied: number;
+        satisfied_at: string | null;
+        upstream_status: string;
+        upstream_qa_status: string;
+      }>(
+        `SELECT td.depends_on_task_id, td.required_status, td.satisfied, td.satisfied_at,
+                u.status AS upstream_status, u.qa_status AS upstream_qa_status
+         FROM task_dependencies td
+         JOIN tasks u ON u.id = td.depends_on_task_id
+         WHERE td.task_id = ?`,
+        taskId
+      )
+      .toArray();
+
+    const depends_on = depRows.map((d) => ({
+      upstream_task_id: d.depends_on_task_id,
+      upstream_status: d.upstream_status,
+      upstream_qa_status: d.upstream_qa_status,
+      condition: d.required_status,
+      satisfied: Boolean(d.satisfied),
+      satisfied_at: d.satisfied_at,
+    }));
+
+    let blocked_reason: string | null = null;
+    if (taskStatus === "blocked") {
+      const terminalFailure = depRows.some((d) =>
+        ["failed", "timeout", "dead_letter", "cancelled", "superseded"].includes(d.upstream_status)
+      );
+      if (terminalFailure) {
+        blocked_reason = "upstream_failed_or_cancelled";
+      } else if (depRows.some((d) => d.satisfied === 0 && d.required_status === "approved" && d.upstream_status === "completed")) {
+        blocked_reason = "waiting_upstream_qa_approved";
+      } else if (depRows.some((d) => d.satisfied === 0)) {
+        blocked_reason = "waiting_upstream_completed";
+      }
+    }
+    return { depends_on, blocked_reason };
+  }
+
   async getTaskById(taskId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const t = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM tasks WHERE id = ? LIMIT 1`, taskId).toArray()[0];
@@ -2514,7 +2759,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
           .toArray()[0];
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
-      return { status: 200, body: t };
+      const depMeta = this.getTaskDependenciesMetaSync(taskId, String(t.status ?? ""));
+      return { status: 200, body: { ...t, ...depMeta } };
     });
   }
 
@@ -2597,7 +2843,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async listTasks(cursor?: string | null, limit = 20, projectId?: string | null, statusFilter?: string | null): Promise<DoHttpResult> {
+  async listTasks(
+    cursor?: string | null,
+    limit = 20,
+    projectId?: string | null,
+    statusFilter?: string | null,
+    runId?: string | null,
+    missionId?: string | null,
+    includeTerminal = false
+  ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const safeLimit = Math.min(Math.max(1, limit), 100);
       const cur = decodeCursor(cursor);
@@ -2608,11 +2862,21 @@ export class ControlPlaneDO extends DurableObject<Env> {
         conditions.push("project_id = ?");
         args.push(projectId);
       }
+      if (runId) {
+        conditions.push("run_id = ?");
+        args.push(runId);
+      }
+      if (missionId) {
+        conditions.push("mission_id = ?");
+        args.push(missionId);
+      }
       if (statusFilter === "active") {
-        conditions.push("status IN ('queued', 'accepted', 'running', 'waiting_approval')");
+        conditions.push("status IN ('blocked', 'queued', 'accepted', 'running', 'waiting_approval')");
       } else if (statusFilter) {
         conditions.push("status = ?");
         args.push(statusFilter);
+      } else if (!includeTerminal) {
+        conditions.push("status NOT IN ('cancelled', 'superseded')");
       }
       if (cur) {
         conditions.push("(created_at < ? OR (created_at = ? AND id < ?))");
@@ -2622,15 +2886,23 @@ export class ControlPlaneDO extends DurableObject<Env> {
       args.push(safeLimit + 1);
 
       const rows = this.sql
-        .exec<{ id: string; project_id: string; target_role: string; assigned_node_id: string | null; status: string; priority: number; objective: string; fencing_token: number; created_at: string; updated_at: string }>(
-          `SELECT id, project_id, target_role, assigned_node_id, status, priority, objective, fencing_token, created_at, updated_at
+        .exec<{
+          id: string; project_id: string; mission_id: string | null; run_id: string | null;
+          target_role: string; assigned_node_id: string | null; status: string; qa_status: string;
+          quality_score: number | null; priority: number; objective: string; fencing_token: number;
+          created_at: string; updated_at: string;
+        }>(
+          `SELECT id, project_id, mission_id, run_id, target_role, assigned_node_id, status, qa_status, quality_score, priority, objective, fencing_token, created_at, updated_at
            FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
           ...args
         )
         .toArray();
 
       const hasMore = rows.length > safeLimit;
-      const items = rows.slice(0, safeLimit);
+      const items = rows.slice(0, safeLimit).map((row) => ({
+        ...row,
+        ...this.getTaskDependenciesMetaSync(row.id, row.status),
+      }));
       const last = items[items.length - 1];
       return {
         status: 200,
@@ -2639,6 +2911,48 @@ export class ControlPlaneDO extends DurableObject<Env> {
           next_cursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
         },
       };
+    });
+  }
+
+  async batchTaskStatus(input: { task_ids: string[]; run_id?: string; include_artifacts?: boolean }): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const uniqueIds = Array.from(new Set(input.task_ids)).slice(0, 50);
+      if (uniqueIds.length === 0) return { status: 200, body: { items: [], summary: { total: 0, by_status: {} } } };
+      const placeholders = uniqueIds.map(() => "?").join(", ");
+      const args: unknown[] = [...uniqueIds];
+      let runClause = "";
+      if (input.run_id) {
+        runClause = " AND run_id = ?";
+        args.push(input.run_id);
+      }
+      const rows = this.sql
+        .exec<{
+          id: string; project_id: string; mission_id: string | null; run_id: string | null;
+          target_role: string; assigned_node_id: string | null; status: string; qa_status: string;
+          quality_score: number | null; fencing_token: number; token_used: number; updated_at: string;
+        }>(
+          `SELECT id, project_id, mission_id, run_id, target_role, assigned_node_id, status, qa_status, quality_score, fencing_token, token_used, updated_at
+           FROM tasks WHERE id IN (${placeholders})${runClause}`,
+          ...args
+        )
+        .toArray();
+
+      const byStatus: Record<string, number> = {};
+      const items = rows.map((row) => {
+        byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
+        const artifacts = input.include_artifacts
+          ? this.sql
+              .exec<{ id: string; kind: string; title: string; mime_type: string; sha256: string; size_bytes: number; upload_status: string }>(
+                `SELECT id, kind, title, mime_type, sha256, size_bytes, upload_status FROM artifacts WHERE task_id = ? ORDER BY created_at DESC`,
+                row.id
+              )
+              .toArray()
+          : undefined;
+        const depMeta = this.getTaskDependenciesMetaSync(row.id, row.status);
+        return input.include_artifacts ? { ...row, ...depMeta, artifacts } : { ...row, ...depMeta };
+      });
+
+      return { status: 200, body: { items, summary: { total: items.length, by_status: byStatus } } };
     });
   }
 
@@ -2879,7 +3193,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
   async initArtifactUploadUrl(
     principal: AuthPrincipal,
-    input: { project_id: string; task_id?: string | null; mission_id?: string | null; target_type: "artifact" | "input"; kind: string; title: string; version: number; mime_type: string; size_bytes?: number; summary: string; expires_at?: string }
+    input: { project_id: string; task_id?: string | null; mission_id?: string | null; run_id?: string | null; target_type: "artifact" | "input"; kind: string; title: string; version: number; mime_type: string; size_bytes?: number; summary: string; expires_at?: string }
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
@@ -2908,17 +3222,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
 
       if (!input.task_id) return { status: 400, body: { error: "TASK_ID_REQUIRED_FOR_ARTIFACT" } };
-      const task = this.sql.exec<{ id: string }>(`SELECT id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, input.task_id, input.project_id).toArray()[0];
+      const task = this.sql.exec<{ id: string; run_id: string | null }>(`SELECT id, run_id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, input.task_id, input.project_id).toArray()[0];
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
 
+      const effectiveRunId = input.run_id ?? task.run_id ?? null;
       const artifactId = uid("art");
-      const storageKey = `projects/${input.project_id}/artifacts/${artifactId}`;
+      const storageKey = effectiveRunId ? `projects/${input.project_id}/runs/${effectiveRunId}/artifacts/${artifactId}` : `projects/${input.project_id}/artifacts/${artifactId}`;
       const backend: "r2" | "do_blob" = this.env.ARTIFACT_STORAGE_MODE === "r2" && this.env.ARTIFACTS_R2 ? "r2" : "do_blob";
       try {
         this.sql.exec(
-          `INSERT INTO artifacts (id, project_id, task_id, node_id, kind, title, version, mime_type, storage_backend, storage_key, sha256, size_bytes, summary, upload_status, expires_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'pending_upload', ?, ?)`,
-          artifactId, input.project_id, input.task_id, actorId, input.kind, input.title, input.version, input.mime_type, backend, storageKey, sizeBytes, input.summary ?? "", input.expires_at ?? null, nowIso
+          `INSERT INTO artifacts (id, project_id, task_id, run_id, node_id, kind, title, version, mime_type, storage_backend, storage_key, sha256, size_bytes, summary, upload_status, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'pending_upload', ?, ?)`,
+          artifactId, input.project_id, input.task_id, effectiveRunId, actorId, input.kind, input.title, input.version, input.mime_type, backend, storageKey, sizeBytes, input.summary ?? "", input.expires_at ?? null, nowIso
         );
       } catch (err) {
         return { status: 409, body: { error: "ARTIFACT_INSERT_CONFLICT", message: String(err) } };
@@ -3213,6 +3528,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     principal: AuthPrincipal,
     input: {
       project_id?: string | null;
+      run_id?: string | null;
       workstream: string;
       scope: "project" | "shared_skill";
       memory_type: string;
@@ -3297,15 +3613,20 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const memId = uid("mem");
       const candExp = addSecondsRfc3339(nowIso, 7 * 86400);
 
+      const srcTaskRun = input.source_task_id
+        ? this.sql.exec<{ run_id: string | null }>(`SELECT run_id FROM tasks WHERE id = ? LIMIT 1`, input.source_task_id).toArray()[0]?.run_id ?? null
+        : null;
+      const effectiveMemRunId = input.run_id ?? srcTaskRun;
+
       this.sql.exec(
         `INSERT INTO memory_entries (
-           id, project_id, workstream, scope, memory_type, title, summary_compact,
+           id, project_id, run_id, workstream, scope, memory_type, title, summary_compact,
            content, content_hash, source_task_id, source_artifact_id, author_node_id,
            confidence, mission_type, tool_used, sop_locked, quality_score,
            status, valid_from, valid_until, revalidate_at, candidate_expires_at,
            index_status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?, ?, 'pending', ?, ?)`,
-        memId, targetProjectId, input.workstream, input.scope, input.memory_type, input.title, input.summary_compact,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?, ?, 'pending', ?, ?)`,
+        memId, targetProjectId, effectiveMemRunId, input.workstream, input.scope, input.memory_type, input.title, input.summary_compact,
         input.content, contentHash, input.source_task_id ?? null, input.source_artifact_id ?? null,
         principal.kind === "node" ? principal.nodeId : null, input.confidence,
         input.mission_type ?? "general", input.tool_used ?? "native", input.sop_locked ? 1 : 0, input.quality_score ?? 85.0,
@@ -3656,7 +3977,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       include_shared_skill: boolean;
       top_k: number;
       detail_level: "compact" | "full";
-      filters?: { mission_type?: string; tool_used?: string; status?: string; sop_locked?: boolean; min_quality_score?: number };
+      filters?: { run_id?: string; mission_type?: string; tool_used?: string; status?: string; sop_locked?: boolean; min_quality_score?: number };
     }
   ): Promise<DoHttpResult> {
     const authErr = this.ctx.storage.transactionSync(() => {
@@ -3715,6 +4036,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const filterClauses: string[] = [];
       const filterArgs: any[] = [];
+      if (input.filters?.run_id) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(input.filters.run_id); }
       if (input.filters?.mission_type) { filterClauses.push(`AND mission_type = ?`); filterArgs.push(input.filters.mission_type); }
       if (input.filters?.tool_used) { filterClauses.push(`AND tool_used = ?`); filterArgs.push(input.filters.tool_used); }
       if (input.filters?.sop_locked !== undefined) { filterClauses.push(`AND sop_locked = ?`); filterArgs.push(input.filters.sop_locked ? 1 : 0); }

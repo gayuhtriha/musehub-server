@@ -93,7 +93,8 @@
     "budget_exceeded",
     "qa_reviewed",
     "dag_unblocked",
-    "cancelled"
+    "cancelled",
+    "superseded"
   ],
   "rfc3339_utc_boundary": {
     "epoch_ms": 1797160800456,

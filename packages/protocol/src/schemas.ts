@@ -16,6 +16,7 @@ import {
 export const CreateTaskSchema = z.object({
   project_id: z.string().min(1).max(128),
   mission_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: z.string().min(1).max(128).nullable().optional(),
   parent_task_id: z.string().min(1).max(128).nullable().optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
   target_role: z.string().regex(ROLE_SLUG_REGEX, 'Role must match ^[a-z0-9][a-z0-9_-]{1,31}$'),
@@ -34,7 +35,16 @@ export const CreateTaskSchema = z.object({
   cache_ttl_secs: z.number().int().min(60).max(604800).optional().default(3600),
   available_at: z.string().optional(),
   deadline_at: z.string().optional(),
-  depends_on: z.array(z.string().min(1).max(128)).max(50).optional().default([]),
+  depends_on: z.array(
+    z.union([
+      z.string().min(1).max(128),
+      z.object({
+        task_id: z.string().min(1).max(128),
+        condition: z.enum(["completed", "approved"]).optional(),
+        require_qa_approval: z.boolean().optional(),
+      }),
+    ])
+  ).max(50).optional().default([]),
   required_skills: z.array(z.string().min(1).max(64)).max(32).optional().default([]),
   execution_method: z.enum(EXECUTION_METHODS).optional().default("NATIVE"),
   fallback_method: z.enum(EXECUTION_METHODS).nullable().optional(),
@@ -47,6 +57,8 @@ export const HeartbeatSchema = z.object({
   fencing_token: z.number().int().positive(),
   extend_secs: z.number().int().min(30).max(3600).optional().default(900),
   progress_note: z.string().max(500).optional(),
+  phase: z.enum(["in_progress", "rendering", "uploading_r2", "verifying_sha256", "finalizing"]).optional(),
+  progress_pct: z.number().int().min(0).max(100).optional(),
 });
 
 export const CompleteTaskSchema = z.object({
@@ -77,6 +89,14 @@ export const QaReviewTaskSchema = z.object({
 export const CancelTaskSchema = z.object({
   reason: z.string().max(1000).optional().default("Cancelled by operator"),
   release_node_lease: z.boolean().optional().default(true),
+  status: z.enum(["cancelled", "superseded"]).optional().default("cancelled"),
+  superseded_by_task_id: z.string().min(1).max(128).nullable().optional(),
+});
+
+export const BatchTaskStatusSchema = z.object({
+  task_ids: z.array(z.string().min(1).max(128)).min(1).max(50),
+  run_id: z.string().min(1).max(128).optional(),
+  include_artifacts: z.boolean().optional().default(false),
 });
 
 export const DecideApprovalSchema = z.object({
@@ -93,6 +113,7 @@ export const RotateNodeKeySchema = z.object({
 export const CreateArtifactSchema = z.object({
   project_id: z.string().min(1),
   task_id: z.string().min(1),
+  run_id: z.string().min(1).max(128).nullable().optional(),
   kind: z.string().min(1).max(64),
   title: z.string().min(1).max(256),
   version: z.number().int().min(1).max(1000).optional().default(1),
@@ -106,6 +127,7 @@ export const ArtifactUploadUrlSchema = z.object({
   project_id: z.string().min(1).max(128),
   task_id: z.string().min(1).max(128).nullable().optional(),
   mission_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: z.string().min(1).max(128).nullable().optional(),
   target_type: z.enum(["artifact", "input"]).optional().default("artifact"),
   kind: z.string().min(1).max(64).optional().default("report"),
   title: z.string().min(1).max(256),
@@ -127,6 +149,7 @@ export const ArtifactConfirmSchema = z.object({
 
 export const CreateMissionSchema = z.object({
   project_id: z.string().min(1).max(128),
+  run_id: z.string().min(1).max(128).nullable().optional(),
   title: z.string().min(1).max(256),
   objective: z.string().min(1).max(16000),
   mission_type: z.string().min(1).max(64).optional().default("general"),
@@ -192,6 +215,7 @@ export const DecideOptimizationProposalSchema = z.object({
 
 export const MemoryProposeSchema = z.object({
   project_id: z.string().min(1).nullable().optional(),
+  run_id: z.string().min(1).max(128).nullable().optional(),
   workstream: z.string().min(1).max(128),
   scope: z.enum(MEMORY_SCOPES),
   memory_type: z.enum(MEMORY_TYPES),
@@ -235,6 +259,7 @@ export const MemoryRelationSchema = z.object({
 });
 
 export const MemorySearchFiltersSchema = z.object({
+  run_id: z.string().min(1).max(128).optional(),
   mission_type: z.string().min(1).max(64).optional(),
   tool_used: z.string().min(1).max(64).optional(),
   status: z.string().min(1).max(32).optional(),

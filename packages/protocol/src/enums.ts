@@ -16,6 +16,7 @@ export const TASK_EVENT_TYPES = [
   "qa_reviewed",
   "dag_unblocked",
   "cancelled",
+  "superseded",
 ] as const;
 
 export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
@@ -36,6 +37,7 @@ const ACTIONABLE_SET = new Set<TaskEventType>([
   "qa_reviewed",
   "dag_unblocked",
   "cancelled",
+  "superseded",
 ]);
 
 export function isActionableTaskEvent(type: string): type is TaskEventType {
@@ -76,6 +78,7 @@ export const TASK_STATUSES = [
   "quota_cooldown",
   "dead_letter",
   "cancelled",
+  "superseded",
 ] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 

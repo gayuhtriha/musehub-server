@@ -72,6 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_project_nodes_node ON project_nodes(node_id, proj
 CREATE TABLE IF NOT EXISTS missions (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  run_id TEXT,
   title TEXT NOT NULL,
   objective TEXT NOT NULL,
   mission_type TEXT NOT NULL DEFAULT 'general',
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+  run_id TEXT,
   parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
   idempotency_key TEXT UNIQUE,
   protocol_version INTEGER NOT NULL DEFAULT 1,
@@ -100,7 +102,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   target_role TEXT NOT NULL,
   failover_eligible INTEGER NOT NULL DEFAULT 0,
   assigned_node_id TEXT REFERENCES nodes(id),
-  status TEXT NOT NULL CHECK (status IN ('blocked', 'queued', 'accepted', 'running', 'waiting_approval', 'completed', 'approved', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled')),
+  status TEXT NOT NULL CHECK (status IN ('blocked', 'queued', 'accepted', 'running', 'waiting_approval', 'completed', 'approved', 'failed', 'timeout', 'quota_cooldown', 'dead_letter', 'cancelled', 'superseded')),
   side_effect_risk TEXT NOT NULL CHECK (side_effect_risk IN ('none', 'external_read', 'external_write', 'irreversible')),
   priority INTEGER NOT NULL DEFAULT 50,
   objective TEXT NOT NULL,
@@ -157,7 +159,7 @@ CREATE TABLE IF NOT EXISTS task_events (
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   node_id TEXT,
   operator_id TEXT,
-  event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled')),
+  event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled','superseded')),
   detail_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
@@ -179,6 +181,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id TEXT,
   node_id TEXT NOT NULL REFERENCES nodes(id),
   kind TEXT NOT NULL,
   title TEXT NOT NULL,
@@ -295,6 +298,7 @@ CREATE TABLE IF NOT EXISTS wake_epochs (
 CREATE TABLE IF NOT EXISTS memory_entries (
   id TEXT PRIMARY KEY,
   project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  run_id TEXT,
   workstream TEXT NOT NULL,
   scope TEXT NOT NULL CHECK (scope IN ('project', 'shared_skill')),
   memory_type TEXT NOT NULL CHECK (memory_type IN ('decision', 'fact', 'lesson_learned', 'skill', 'preference', 'constraint', 'failure', 'open_question')),

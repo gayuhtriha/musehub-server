@@ -3,6 +3,7 @@ import type { ZodTypeAny, z } from "zod";
 import {
   ArtifactConfirmSchema,
   ArtifactUploadUrlSchema,
+  BatchTaskStatusSchema,
   CancelTaskSchema,
   CompleteTaskSchema,
   CreateArtifactSchema,
@@ -497,7 +498,10 @@ app.post("/v1/tasks/:taskId/heartbeat", requireAuth("node"), async (c) => {
     principal.nodeId,
     parsed.data.fencing_token,
     leaseTokenHash,
-    parsed.data.extend_secs
+    parsed.data.extend_secs,
+    parsed.data.progress_note,
+    parsed.data.phase,
+    parsed.data.progress_pct
   );
   return c.json(res.body, res.status as 200);
 });
@@ -643,7 +647,9 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
   const storageBackend: "do_blob" | "r2" = mode === "r2" && c.env.ARTIFACTS_R2 ? "r2" : "do_blob";
   const storageKey =
     storageBackend === "r2"
-      ? `projects/${parsed.data.project_id}/artifacts/${artifactId}`
+      ? parsed.data.run_id
+        ? `projects/${parsed.data.project_id}/runs/${parsed.data.run_id}/artifacts/${artifactId}`
+        : `projects/${parsed.data.project_id}/artifacts/${artifactId}`
       : `do_blob:${artifactId}`;
 
   if (storageBackend === "r2" && c.env.ARTIFACTS_R2) {
@@ -658,6 +664,7 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
       artifactId,
       projectId: parsed.data.project_id,
       taskId: parsed.data.task_id,
+      runId: parsed.data.run_id ?? null,
       nodeId,
       kind: parsed.data.kind,
       title: parsed.data.title,
@@ -781,12 +788,22 @@ app.get("/v1/approvals", requireAuth("operator"), async (c) => {
   return c.json(res.body, res.status as 200);
 });
 
-app.get("/v1/tasks", requireAuth("operator"), async (c) => {
+app.get("/v1/tasks", requireAuth("any"), async (c) => {
   const cursor = c.req.query("cursor") ?? null;
   const limit = Number(c.req.query("limit") ?? "20");
   const projectId = c.req.query("project_id") ?? null;
   const status = c.req.query("status") ?? null;
-  const res = await getControlPlaneStub(c.env).listTasks(cursor, limit, projectId, status);
+  const runId = c.req.query("run_id") ?? null;
+  const missionId = c.req.query("mission_id") ?? null;
+  const includeTerminal = c.req.query("include_terminal") === "true";
+  const res = await getControlPlaneStub(c.env).listTasks(cursor, limit, projectId, status, runId, missionId, includeTerminal);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/tasks/batch-status", requireAuth("any"), async (c) => {
+  const parsed = parseJsonBody(c, BatchTaskStatusSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).batchTaskStatus(parsed.data);
   return c.json(res.body, res.status as 200);
 });
 
@@ -941,13 +958,12 @@ app.post("/v1/tasks/:taskId/qa-review", requireAuth("any"), async (c) => {
   return c.json(res.body, res.status as 200);
 });
 
-app.post("/v1/tasks/:taskId/cancel", requireAuth("operator"), async (c) => {
+app.post("/v1/tasks/:taskId/cancel", requireAuth("any"), async (c) => {
   const principal = c.get("principal");
-  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
   const taskId = c.req.param("taskId") ?? "";
   const parsed = parseJsonBody(c, CancelTaskSchema, true);
   if (!parsed.ok) return parsed.response;
-  const res = await getControlPlaneStub(c.env).cancelTask(taskId, principal.operatorId, parsed.data);
+  const res = await getControlPlaneStub(c.env).cancelTask(taskId, principal, parsed.data);
   return c.json(res.body, res.status as 200);
 });
 
