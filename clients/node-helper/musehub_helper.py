@@ -19,6 +19,7 @@ import base64
 import fcntl
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -37,12 +38,13 @@ class CorruptCheckpointError(RuntimeError):
     pass
 
 
-def load_env_file_if_needed(env_path: str = "/etc/musehub/node.env") -> None:
+def load_env_file_if_needed(env_path: Optional[str] = None) -> None:
     has_url = os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL")
     has_key = os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY")
-    if has_url and has_key:
+    has_id = os.environ.get("MUSEHUB_NODE_ID")
+    if has_url and has_key and has_id:
         return
-    p = Path(env_path)
+    p = Path(env_path or os.environ.get("MUSEHUB_ENV_FILE", "/etc/musehub/node.env"))
     if not p.is_file():
         return
     for raw_line in p.read_text(encoding="utf-8").splitlines():
@@ -208,7 +210,6 @@ def reconcile_pending(
         "POST", endpoint, node_key=node_key, body=payload, lease_token=lease_token
     )
     if status in (200, 409):
-        # 200 (ok/idempotent) or 409 (conflict/stale): clear pending & active lease
         store.write_atomic({})
         return {}
     raise RuntimeError(
@@ -222,7 +223,6 @@ def cmd_claim(args: argparse.Namespace) -> int:
     try:
         state = reconcile_pending(store, api_url, node_key)
         if state.get("active_lease"):
-            # Active lease already held locally; exit silently to avoid LLM noise
             return 0
 
         status, resp = http_json(
@@ -247,11 +247,20 @@ def cmd_claim(args: argparse.Namespace) -> int:
             }
         }
         store.write_atomic(new_state)
-        print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+        redacted_json = json.dumps(redact_for_stdout(resp), ensure_ascii=False)
+        on_task_cmd = getattr(args, "on_task_cmd", None)
+        if on_task_cmd:
+            proc = subprocess.run(
+                on_task_cmd,
+                input=redacted_json,
+                text=True,
+                shell=True,
+            )
+            return proc.returncode
+        print(redacted_json)
         return 0
     finally:
         store.close()
-
 
 
 def cmd_node_heartbeat(args: argparse.Namespace) -> int:
@@ -269,6 +278,7 @@ def cmd_node_heartbeat(args: argparse.Namespace) -> int:
         raise RuntimeError(f"node-heartbeat failed ({status}): {resp}")
     print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
     return 0
+
 
 def cmd_heartbeat(args: argparse.Namespace) -> int:
     api_url, node_id, node_key, state_dir = get_config()
@@ -498,7 +508,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MuseHub Node Helper v5.5.5")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("claim", help="Reconcile pending submission and claim next task")
+    clm = sub.add_parser("claim", help="Reconcile pending submission and claim next task")
+    clm.add_argument("--on-task-cmd", default=None, help="Optional shell command to invoke with task JSON on stdin when HTTP 200")
 
     nhb = sub.add_parser("node-heartbeat", help="Send node liveness heartbeat without claiming tasks")
     nhb.add_argument("--quota-state", choices=["ok", "low", "cooldown"])
