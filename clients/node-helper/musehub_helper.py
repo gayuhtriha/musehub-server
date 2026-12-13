@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 MuseHub Node Helper (Control Plane v5.5.5 + Global Vector Memory v1.2)
-Pure Python 3 standard-library client for Worker Nodes (CTR-01..CTR-05).
+Pure Python 3 standard-library client for MuseHub worker nodes.
 
 Features:
 - Exclusive fcntl.flock locking around checkpoint state
@@ -17,12 +17,16 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -32,6 +36,7 @@ USER_AGENT = (
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
 REDACTED = "[REDACTED_IN_CHECKPOINT]"
+CONNECTOR_AUTH_MARKER = "__MUSEHUB_CUSTOM_CONNECTOR__"
 
 
 class CorruptCheckpointError(RuntimeError):
@@ -40,11 +45,18 @@ class CorruptCheckpointError(RuntimeError):
 
 def load_env_file_if_needed(env_path: Optional[str] = None) -> None:
     has_url = os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL")
-    has_key = os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY")
+    has_auth = (
+        os.environ.get("MUSEHUB_NODE_KEY")
+        or os.environ.get("MUSEHUB_API_KEY")
+        or os.environ.get("MUSEHUB_CONNECTOR_NAME")
+    )
     has_id = os.environ.get("MUSEHUB_NODE_ID")
-    if has_url and has_key and has_id:
+    if has_url and has_auth and has_id:
         return
-    p = Path(env_path or os.environ.get("MUSEHUB_ENV_FILE", "/etc/musehub/node.env"))
+    default_env = Path.home() / ".musehub" / "node.env"
+    if not default_env.is_file():
+        default_env = Path("/etc/musehub/node.env")
+    p = Path(env_path or os.environ.get("MUSEHUB_ENV_FILE", str(default_env)))
     if not p.is_file():
         return
     for raw_line in p.read_text(encoding="utf-8").splitlines():
@@ -62,7 +74,12 @@ def get_config() -> Tuple[str, str, str, Path]:
     load_env_file_if_needed()
     api_url = (os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL") or "").rstrip("/")
     node_id = os.environ.get("MUSEHUB_NODE_ID", "").strip()
-    node_key = (os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY") or "").strip()
+    connector_name = os.environ.get("MUSEHUB_CONNECTOR_NAME", "").strip()
+    node_key = (
+        os.environ.get("MUSEHUB_NODE_KEY") or os.environ.get("MUSEHUB_API_KEY") or ""
+    ).strip()
+    if connector_name and not node_key:
+        node_key = CONNECTOR_AUTH_MARKER
     state_dir_env = os.environ.get("MUSEHUB_STATE_DIR", "")
     if state_dir_env:
         state_dir = Path(state_dir_env)
@@ -75,7 +92,7 @@ def get_config() -> Tuple[str, str, str, Path]:
 
     if not api_url or not node_id or not node_key:
         raise RuntimeError(
-            "Missing MUSEHUB_API_URL, MUSEHUB_NODE_ID, or MUSEHUB_NODE_KEY"
+            "Missing MUSEHUB_API_URL, MUSEHUB_NODE_ID, or node authentication"
         )
     return api_url, node_id, node_key, state_dir
 
@@ -153,6 +170,87 @@ class CheckpointStore:
             raise
 
 
+def _is_initial_network_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        return "timed out" in str(reason).lower()
+    return False
+
+
+def _http_request_bytes(
+    method: str,
+    url: str,
+    node_key: Optional[str] = None,
+    body: Optional[Dict[str, Any]] = None,
+    lease_token: Optional[str] = None,
+    timeout: int = 30,
+    accept: str = "application/json",
+    retry_on_timeout: bool = True,
+) -> Tuple[int, bytes, Any]:
+    """Send one HTTP request with optional initial-timeout retry.
+
+    When retry_on_timeout is true, one retry covers connector egress warm-up
+    failures before an HTTP response is received. Callers disable it for
+    non-idempotent resource creation, where a read timeout may mean the server
+    already processed the first request. HTTP responses, including errors and
+    redirects, are never retried. Redirects are refused so authenticated
+    headers cannot be carried to another location.
+    """
+    data_bytes = None
+    if body is not None:
+        data_bytes = json.dumps(body).encode("utf-8")
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("redirect refused, verify the MuseHub endpoint")
+
+    opener = urllib.request.build_opener(NoRedirect())
+
+    for attempt in range(2):
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": accept,
+        }
+        if node_key and node_key != CONNECTOR_AUTH_MARKER:
+            headers["Authorization"] = f"Bearer {node_key}"
+        if lease_token:
+            headers["X-Lease-Token"] = lease_token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(
+            url, data=data_bytes, headers=headers, method=method
+        )
+        if node_key == CONNECTOR_AUTH_MARKER:
+            connector_name = os.environ.get("MUSEHUB_CONNECTOR_NAME", "").strip()
+            if not connector_name:
+                raise RuntimeError("Missing MUSEHUB_CONNECTOR_NAME")
+            sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+            from dynamic_credentials import add_surrogate_to_request
+
+            hostname = urllib.parse.urlparse(url).hostname or ""
+            add_surrogate_to_request(
+                req, connector_name, allowed_hosts=[hostname]
+            )
+
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return resp.getcode(), resp.read(), resp.headers
+        except urllib.error.HTTPError as err:
+            return err.code, err.read(), err.headers
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            if retry_on_timeout and attempt == 0 and _is_initial_network_timeout(exc):
+                time.sleep(1)
+                continue
+            raise
+
+    raise RuntimeError("unreachable HTTP retry state")
+
+
 def http_json(
     method: str,
     url: str,
@@ -160,35 +258,25 @@ def http_json(
     body: Optional[Dict[str, Any]] = None,
     lease_token: Optional[str] = None,
     timeout: int = 30,
+    retry_on_timeout: bool = True,
 ) -> Tuple[int, Dict[str, Any]]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-    }
-    if node_key:
-        headers["Authorization"] = f"Bearer {node_key}"
-    if lease_token:
-        headers["X-Lease-Token"] = lease_token
-    data_bytes = None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-        data_bytes = json.dumps(body).encode("utf-8")
-
-    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    status, raw_bytes, _ = _http_request_bytes(
+        method,
+        url,
+        node_key=node_key,
+        body=body,
+        lease_token=lease_token,
+        timeout=timeout,
+        retry_on_timeout=retry_on_timeout,
+    )
+    raw = raw_bytes.decode("utf-8", errors="replace")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw.strip() else {}
-            return status, parsed
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw) if raw.strip() else {}
-        except json.JSONDecodeError:
-            parsed = {"raw": raw}
-        return err.code, parsed
-
+        parsed = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {"raw": raw}
+    if not isinstance(parsed, dict):
+        parsed = {"value": parsed}
+    return status, parsed
 
 def reconcile_pending(
     store: CheckpointStore, api_url: str, node_key: str
@@ -436,6 +524,7 @@ def cmd_upload_artifact(args: argparse.Namespace) -> int:
             "content_base64": b64,
             "summary": args.summary,
         },
+        retry_on_timeout=False,
     )
     if status != 201:
         sys.stderr.write(json.dumps({"error": "upload_failed", "status": status, "detail": resp}) + "\n")
@@ -443,6 +532,126 @@ def cmd_upload_artifact(args: argparse.Namespace) -> int:
     print(json.dumps(resp, ensure_ascii=False))
     return 0
 
+
+
+def cmd_download_artifact(args: argparse.Namespace) -> int:
+    api_url, _, node_key, _ = get_config()
+    download_url = args.download_url
+    metadata: Dict[str, Any] = {}
+
+    if args.artifact_id:
+        artifact_id = urllib.parse.quote(args.artifact_id, safe="")
+        status, metadata = http_json(
+            "GET", f"{api_url}/v1/artifacts/{artifact_id}", node_key=node_key
+        )
+        if status != 200:
+            sys.stderr.write(
+                json.dumps(
+                    {"error": "artifact_metadata_failed", "status": status, "detail": metadata}
+                )
+                + "\n"
+            )
+            return 1
+        nested = metadata.get("artifact") if isinstance(metadata.get("artifact"), dict) else {}
+        download_url = (
+            download_url
+            or metadata.get("download_url")
+            or metadata.get("signed_download_url")
+            or nested.get("download_url")
+            or nested.get("signed_download_url")
+        )
+        if nested:
+            metadata = {**nested, **metadata}
+
+    if not download_url:
+        sys.stderr.write(
+            "Artifact metadata did not include download_url or signed_download_url\n"
+        )
+        return 1
+
+    expected_sha256 = (
+        args.expected_sha256
+        or metadata.get("sha256")
+        or metadata.get("content_sha256")
+        or metadata.get("checksum_sha256")
+        or ""
+    ).strip().lower()
+    if getattr(args, "require_sha256", False) and not expected_sha256:
+        sys.stderr.write(
+            "Refusing artifact download without an expected SHA-256 from CLI or metadata\n"
+        )
+        return 1
+
+    resolved_url = urllib.parse.urljoin(api_url.rstrip("/") + "/", download_url)
+    api_host = (urllib.parse.urlparse(api_url).hostname or "").lower()
+    download_host = (urllib.parse.urlparse(resolved_url).hostname or "").lower()
+    if urllib.parse.urlparse(resolved_url).scheme != "https" or download_host != api_host:
+        sys.stderr.write("Refusing artifact download outside the configured MuseHub HTTPS host\n")
+        return 1
+
+    status, raw_bytes, _ = _http_request_bytes(
+        "GET",
+        resolved_url,
+        node_key=node_key,
+        accept="*/*",
+    )
+    if status != 200:
+        detail = raw_bytes.decode("utf-8", errors="replace")[:1000]
+        sys.stderr.write(
+            json.dumps(
+                {"error": "artifact_download_failed", "status": status, "detail": detail}
+            )
+            + "\n"
+        )
+        return 1
+
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 and actual_sha256 != expected_sha256:
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "error": "artifact_sha256_mismatch",
+                    "expected_sha256": expected_sha256,
+                    "actual_sha256": actual_sha256,
+                }
+            )
+            + "\n"
+        )
+        return 1
+
+    output_path = Path(args.output).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(output_path.parent), prefix=f".{output_path.name}.tmp."
+    )
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, output_path)
+        os.chmod(output_path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    print(
+        json.dumps(
+            {
+                "artifact_id": args.artifact_id,
+                "output": str(output_path),
+                "size_bytes": len(raw_bytes),
+                "sha256": actual_sha256,
+                "sha256_verified": bool(expected_sha256),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 def cmd_memory_search(args: argparse.Namespace) -> int:
     api_url, _, node_key, _ = get_config()
@@ -484,7 +693,11 @@ def cmd_memory_propose(args: argparse.Namespace) -> int:
         "confidence": args.confidence,
     }
     status, resp = http_json(
-        "POST", f"{api_url}/v1/memory/propose", node_key=node_key, body=body
+        "POST",
+        f"{api_url}/v1/memory/propose",
+        node_key=node_key,
+        body=body,
+        retry_on_timeout=False,
     )
     if status != 201:
         sys.stderr.write(json.dumps({"error": "memory_propose_failed", "status": status, "detail": resp}) + "\n")
@@ -492,6 +705,86 @@ def cmd_memory_propose(args: argparse.Namespace) -> int:
     print(json.dumps(resp, ensure_ascii=False))
     return 0
 
+
+
+def cmd_api(args: argparse.Namespace) -> int:
+    """Call a MuseHub API path with the configured node authentication.
+
+    Only a path on the configured MuseHub host is accepted. The request uses
+    the same surrogate authentication and redirect refusal as every other
+    helper request. GET retries an initial network timeout once; mutations do
+    not unless --retry-timeout is explicitly supplied.
+    """
+    api_url, _, node_key, _ = get_config()
+    method = args.method.upper()
+    path = args.path.strip()
+
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or "\\" in path
+        or any(ord(ch) <= 32 for ch in path)
+    ):
+        sys.stderr.write("API path must be an absolute path on the configured MuseHub host\n")
+        return 2
+
+    parsed_path = urllib.parse.urlsplit(path)
+    if parsed_path.scheme or parsed_path.netloc:
+        sys.stderr.write("API path must not include a scheme or host\n")
+        return 2
+    query_keys = {
+        key.lower()
+        for key, _ in urllib.parse.parse_qsl(parsed_path.query, keep_blank_values=True)
+    }
+    if query_keys.intersection({"lease_token", "api_key", "token", "authorization"}):
+        sys.stderr.write("Refusing to send a credential in the API query string\n")
+        return 2
+
+    payload: Optional[Dict[str, Any]] = None
+    if args.json is not None or args.json_file is not None:
+        raw_payload = (
+            Path(args.json_file).read_text(encoding="utf-8")
+            if args.json_file is not None
+            else args.json
+        )
+        try:
+            parsed_payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"Invalid JSON payload: {exc}\n")
+            return 2
+        if not isinstance(parsed_payload, dict):
+            sys.stderr.write("JSON payload must be an object\n")
+            return 2
+        payload = parsed_payload
+
+    resolved_url = urllib.parse.urljoin(api_url.rstrip("/") + "/", path.lstrip("/"))
+    api_host = (urllib.parse.urlparse(api_url).hostname or "").lower()
+    resolved_host = (urllib.parse.urlparse(resolved_url).hostname or "").lower()
+    if (
+        urllib.parse.urlparse(resolved_url).scheme != "https"
+        or resolved_host != api_host
+    ):
+        sys.stderr.write("Refusing API request outside the configured MuseHub HTTPS host\n")
+        return 2
+
+    status, resp = http_json(
+        method,
+        resolved_url,
+        node_key=node_key,
+        body=payload,
+        retry_on_timeout=(method == "GET" or getattr(args, "retry_timeout", False)),
+    )
+    if 200 <= status < 300:
+        print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+        return 0
+    sys.stderr.write(
+        json.dumps(
+            {"error": "api_request_failed", "status": status, "detail": resp},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    return 1
 
 def cmd_status(args: argparse.Namespace) -> int:
     _, node_id, _, state_dir = get_config()
@@ -539,6 +832,18 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--mime-type", required=True)
     up.add_argument("--summary", required=True)
 
+    dl = sub.add_parser("download-artifact", help="Download artifact and verify SHA-256")
+    dl_source = dl.add_mutually_exclusive_group(required=True)
+    dl_source.add_argument("--artifact-id")
+    dl_source.add_argument("--download-url")
+    dl.add_argument("--output", required=True)
+    dl.add_argument("--expected-sha256")
+    dl.add_argument(
+        "--require-sha256",
+        action="store_true",
+        help="Refuse download when neither CLI nor metadata provides SHA-256",
+    )
+
     ms = sub.add_parser("memory-search", help="Search Global Vector Memory")
     ms.add_argument("--project-id", required=True)
     ms.add_argument("--query", required=True)
@@ -560,6 +865,18 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--source-task-id", required=True)
     mp.add_argument("--confidence", type=float, default=0.8)
 
+    api = sub.add_parser("api", help="Call a MuseHub API path with node authentication")
+    api.add_argument("method", choices=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    api.add_argument("path", help="Absolute API path, for example /v1/tasks")
+    api_payload = api.add_mutually_exclusive_group()
+    api_payload.add_argument("--json", help="JSON object payload")
+    api_payload.add_argument("--json-file", help="Path to a JSON object payload file")
+    api.add_argument(
+        "--retry-timeout",
+        action="store_true",
+        help="Retry a mutation once after an initial network timeout",
+    )
+
     sub.add_parser("status", help="Inspect redacted local checkpoint")
     return p
 
@@ -574,8 +891,10 @@ def main() -> int:
         "complete": cmd_complete,
         "fail": cmd_fail,
         "upload-artifact": cmd_upload_artifact,
+        "download-artifact": cmd_download_artifact,
         "memory-search": cmd_memory_search,
         "memory-propose": cmd_memory_propose,
+        "api": cmd_api,
         "status": cmd_status,
     }
     try:
