@@ -450,19 +450,11 @@ app.post("/v1/nodes/:nodeId/heartbeat", requireAuth("node"), async (c) => {
   if (principal.kind !== "node" || principal.nodeId !== nodeId) {
     return c.json({ error: "NODE_IDENTITY_MISMATCH" }, 403);
   }
-  const rawText = await c.req.text();
+  const rawText = (c.get("rawBody") ?? "").trim();
   let body: Record<string, any> = {};
-  if (rawText.trim().length > 0) {
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawText);
-    } catch {
-      return c.json({ error: "INVALID_JSON" }, 400);
-    }
-    const parsed = NodeHeartbeatSchema.safeParse(parsedJson);
-    if (!parsed.success) {
-      return c.json({ error: "VALIDATION_ERROR", issues: parsed.error.issues }, 400);
-    }
+  if (rawText.length > 0 && rawText !== "null") {
+    const parsed = parseJsonBody(c, NodeHeartbeatSchema, true);
+    if (!parsed.ok) return parsed.response;
     body = parsed.data ?? {};
   }
   const res = await getControlPlaneStub(c.env).heartbeatNode(nodeId, body);

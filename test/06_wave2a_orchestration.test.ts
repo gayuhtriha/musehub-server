@@ -11,6 +11,20 @@ describe("Wave 2A: Modular Skills, DAG, Multimodal R2, Elastic CTR-05, Optimizat
   it("Test 46: Modular skill registration in node-heartbeat & strict required_skills routing on /claim", async () => {
     const env = await seedMvp();
 
+    // Backward compatibility: empty body without Content-Type and {} without skills must return 200
+    const hbEmptyRes = await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: env.researchKey,
+    });
+    expect(hbEmptyRes.status).toBe(200);
+
+    const hbEmptyObjRes = await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: env.researchKey,
+      body: {},
+    });
+    expect(hbEmptyObjRes.status).toBe(200);
+
     const hbRes = await api("/v1/nodes/CTR-02/heartbeat", {
       method: "POST",
       key: env.researchKey,
@@ -26,6 +40,15 @@ describe("Wave 2A: Modular Skills, DAG, Multimodal R2, Elastic CTR-05, Optimizat
     };
     expect(hbBody.skills).toEqual(["agent_reach", "pdf_parser"]);
     expect(hbBody.capabilities).toEqual({ max_pdf_pages: 50 });
+
+    // Subsequent {} heartbeat must preserve existing skills
+    const hbPreserveRes = await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: env.researchKey,
+      body: {},
+    });
+    expect(hbPreserveRes.status).toBe(200);
+    expect(((await hbPreserveRes.json()) as { skills: string[] }).skills).toEqual(["agent_reach", "pdf_parser"]);
 
     // Task requiring video/remotion skill cannot be claimed by CTR-02
     const tVideoRes = await api("/v1/tasks", {

@@ -351,11 +351,30 @@ def cmd_claim(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _parse_skills_env() -> Optional[list]:
+    raw = (os.environ.get("SKILLS_JSON") or os.environ.get("MUSEHUB_NODE_SKILLS") or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(s).strip() for s in parsed if str(s).strip()]
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
 def cmd_node_heartbeat(args: argparse.Namespace) -> int:
     api_url, node_id, node_key, _ = get_config()
-    body = {}
+    body: Dict[str, Any] = {}
     if getattr(args, "quota_state", None):
         body["quota_state"] = args.quota_state
+    skills = _parse_skills_env()
+    if skills is not None:
+        body["skills"] = skills
+    caps_raw = (os.environ.get("CAPABILITIES_JSON") or "").strip()
+    if caps_raw:
+        caps = json.loads(caps_raw)
+        if isinstance(caps, dict):
+            body["capabilities"] = caps
     status, resp = http_json(
         "POST",
         f"{api_url}/v1/nodes/{node_id}/heartbeat",
