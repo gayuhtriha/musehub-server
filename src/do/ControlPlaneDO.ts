@@ -445,6 +445,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
     if (!memCols.includes("tool_used")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN tool_used TEXT NOT NULL DEFAULT 'native';`);
     if (!memCols.includes("sop_locked")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN sop_locked INTEGER NOT NULL DEFAULT 0;`);
     if (!memCols.includes("quality_score")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN quality_score REAL NOT NULL DEFAULT 85.0;`);
+
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id, status, created_at DESC);`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_qa_status ON tasks(qa_status, status, updated_at DESC);`);
   }
 
   private ensureDefaultWakeEpochsSync(): void {

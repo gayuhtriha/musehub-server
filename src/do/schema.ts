@@ -139,8 +139,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_project_list ON tasks(project_id, status, c
 CREATE INDEX IF NOT EXISTS idx_tasks_cursor_list ON tasks(status, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_active_node ON tasks(assigned_node_id, status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_cache_lookup ON tasks(project_id, context_hash, status, cache_expires_at);
-CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id, status, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_qa_status ON tasks(qa_status, status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS task_dependencies (
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
