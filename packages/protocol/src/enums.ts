@@ -13,6 +13,9 @@ export const TASK_EVENT_TYPES = [
   "approval_expired",
   "policy_blocked",
   "budget_exceeded",
+  "qa_reviewed",
+  "dag_unblocked",
+  "cancelled",
 ] as const;
 
 export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
@@ -30,6 +33,9 @@ const ACTIONABLE_SET = new Set<TaskEventType>([
   "policy_blocked",
   "budget_exceeded",
   "completed",
+  "qa_reviewed",
+  "dag_unblocked",
+  "cancelled",
 ]);
 
 export function isActionableTaskEvent(type: string): type is TaskEventType {
@@ -58,11 +64,13 @@ export const NODE_STATUSES = [
 export type NodeStatus = (typeof NODE_STATUSES)[number];
 
 export const TASK_STATUSES = [
+  "blocked",
   "queued",
   "accepted",
   "running",
   "waiting_approval",
   "completed",
+  "approved",
   "failed",
   "timeout",
   "quota_cooldown",
@@ -70,6 +78,34 @@ export const TASK_STATUSES = [
   "cancelled",
 ] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export const EXECUTION_METHODS = [
+  "NATIVE",
+  "EXTERNAL_API",
+  "BROWSER_AUTOMATION",
+  "LOCAL_RENDER",
+] as const;
+export type ExecutionMethod = (typeof EXECUTION_METHODS)[number];
+
+export const WORKLOAD_MODES = ["HEAVY_DISCOVERY", "LIGHT_ROUTINE"] as const;
+export type WorkloadMode = (typeof WORKLOAD_MODES)[number];
+
+export const QA_DECISIONS = ["APPROVED", "REJECTED", "REVISION_REQUESTED"] as const;
+export type QaDecision = (typeof QA_DECISIONS)[number];
+
+export const PROPOSAL_TYPES = [
+  "EFFICIENCY_GAIN",
+  "QUALITY_UPGRADE",
+  "HYBRID_OPTIMIZATION",
+] as const;
+export type ProposalType = (typeof PROPOSAL_TYPES)[number];
+
+export const QA_VERIFICATION_STATUSES = [
+  "PENDING_QA",
+  "VERIFIED_NO_REGRESSION",
+  "QA_REJECTED",
+] as const;
+export type QaVerificationStatus = (typeof QA_VERIFICATION_STATUSES)[number];
 
 export const SIDE_EFFECT_RISKS = [
   "none",

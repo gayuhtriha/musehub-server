@@ -1,11 +1,18 @@
 import { Hono, type Context } from "hono";
 import type { ZodTypeAny, z } from "zod";
 import {
+  ArtifactConfirmSchema,
+  ArtifactUploadUrlSchema,
+  CancelTaskSchema,
   CompleteTaskSchema,
   CreateArtifactSchema,
+  CreateMissionInputSchema,
+  CreateMissionSchema,
   CreateNodeSchema,
+  CreateOptimizationProposalSchema,
   CreateTaskSchema,
   DecideApprovalSchema,
+  DecideOptimizationProposalSchema,
   FailTaskSchema,
   HeartbeatSchema,
   NodeHeartbeatSchema,
@@ -15,7 +22,11 @@ import {
   MemoryRelationSchema,
   MemorySearchSchema,
   MemorySupersedeSchema,
+  QaReviewTaskSchema,
+  QaVerifyProposalSchema,
   RotateNodeKeySchema,
+  UpdateClusterWorkloadSchema,
+  UpdateInputExtractionSchema,
   UpdateNodeSchema,
   canonicalContextHash,
   canonicalResultHash,
@@ -44,6 +55,10 @@ const R2_ALLOWED_MIMES = new Set([
   "application/pdf",
   "image/png",
   "image/jpeg",
+  "image/webp",
+  "video/mp4",
+  "video/webm",
+  "application/octet-stream",
 ]);
 
 const FORBIDDEN_QUERY_PARAMS = new Set([
@@ -185,8 +200,16 @@ app.use("*", async (c, next) => {
   const method = c.req.method.toUpperCase();
   if (method === "POST" || method === "PUT" || method === "PATCH") {
     const path = new URL(c.req.url).pathname;
-    const maxBytes =
-      path === "/v1/artifacts" ? ARTIFACT_MAX_RAW_JSON_BYTES : DEFAULT_MAX_BODY_BYTES;
+    if (
+      method === "PUT" &&
+      (/^\/v1\/artifacts\/[^/]+\/upload$/.test(path) || /^\/v1\/inputs\/[^/]+\/upload$/.test(path))
+    ) {
+      await next();
+      return;
+    }
+    const isLargeJson =
+      path === "/v1/artifacts" || /^\/v1\/missions\/[^/]+\/inputs$/.test(path);
+    const maxBytes = isLargeJson ? ARTIFACT_MAX_RAW_JSON_BYTES : DEFAULT_MAX_BODY_BYTES;
 
     const clHeader = c.req.header("content-length");
     if (clHeader) {
@@ -457,9 +480,9 @@ app.post("/v1/nodes/:nodeId/claim", requireAuth("node"), async (c) => {
 
   const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role);
   if (res.status === 204) {
-    return c.body(null, 204);
+    return new Response(null, { status: 204, headers: res.headers });
   }
-  return c.json(res.body, res.status as 200);
+  return c.json(res.body, res.status as 200, res.headers);
 });
 
 // Heartbeat task (Node only)
@@ -914,4 +937,251 @@ app.get("/v1/memory/:memoryId", requireAuth("any"), async (c) => {
 });
 
 export { ControlPlaneDO };
+
+// ==================== WAVE 2A ROUTES ====================
+
+app.post("/v1/tasks/:taskId/qa-review", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const taskId = c.req.param("taskId") ?? "";
+  const parsed = parseJsonBody(c, QaReviewTaskSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).qaReviewTask(taskId, principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/tasks/:taskId/cancel", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const taskId = c.req.param("taskId") ?? "";
+  const parsed = parseJsonBody(c, CancelTaskSchema, true);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).cancelTask(taskId, principal.operatorId, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.get("/v1/cluster/workload", requireAuth("any"), async (c) => {
+  const res = await getControlPlaneStub(c.env).getClusterWorkload();
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/cluster/workload", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const parsed = parseJsonBody(c, UpdateClusterWorkloadSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).updateClusterWorkload(principal.operatorId, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/artifacts/upload-url", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, ArtifactUploadUrlSchema);
+  if (!parsed.ok) return parsed.response;
+  const secret = c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET;
+  if (!secret) return c.json({ error: "SIGNING_SECRET_NOT_CONFIGURED" }, 500);
+
+  const stub = getControlPlaneStub(c.env);
+  const res = await stub.initArtifactUploadUrl(principal, parsed.data);
+  if (res.status >= 400) return c.json(res.body, res.status as 400);
+
+  const ttlSecs = 900;
+  const expEpoch = Math.floor(Date.now() / 1000) + ttlSecs;
+  const expIso = new Date(expEpoch * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const targetId = String(res.body.artifact_id ?? res.body.input_id);
+  const projectId = String(res.body.project_id);
+  const sig = await signArtifactHmac(secret, `upload:${targetId}`, projectId, expEpoch);
+  const uploadPath =
+    res.body.target_type === "input"
+      ? `/v1/inputs/${targetId}/upload?exp=${expEpoch}&sig=${sig}`
+      : `/v1/artifacts/${targetId}/upload?exp=${expEpoch}&sig=${sig}`;
+
+  return c.json(
+    { ...res.body, upload_url: uploadPath, upload_method: "PUT", confirm_url: "/v1/artifacts/confirm", upload_expires_at: expIso },
+    201
+  );
+});
+
+async function handleSignedUpload(c: Context<{ Bindings: Env; Variables: AppVariables }>, targetType: "artifact" | "input", id: string) {
+  const expStr = c.req.query("exp");
+  const sig = c.req.query("sig");
+  if (!expStr || !sig) return c.json({ error: "MISSING_SIGNATURE" }, 401);
+  const expEpoch = Number(expStr);
+  if (!Number.isFinite(expEpoch) || expEpoch < Math.floor(Date.now() / 1000)) return c.json({ error: "UPLOAD_LINK_EXPIRED" }, 403);
+
+  const stub = getControlPlaneStub(c.env);
+  const target = await stub.getArtifactUploadTarget(targetType, id);
+  if (!target) return c.json({ error: targetType === "input" ? "INPUT_ARTIFACT_NOT_FOUND" : "ARTIFACT_NOT_FOUND" }, 404);
+
+  const secrets: string[] = [];
+  if (c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET) secrets.push(c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET);
+  if (c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET_PREV) secrets.push(c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET_PREV);
+
+  const valid = await verifyArtifactHmac(secrets, `upload:${id}`, target.project_id, expEpoch, sig);
+  if (!valid) return c.json({ error: "INVALID_SIGNATURE" }, 403);
+
+  const buf = await c.req.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const sha256 = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  if (target.storage_backend === "r2" && c.env.ARTIFACTS_R2) {
+    await c.env.ARTIFACTS_R2.put(target.storage_key, bytes, { httpMetadata: { contentType: target.mime_type }, customMetadata: { sha256, project_id: target.project_id } });
+  } else {
+    await stub.saveUploadedBlobSync(targetType, id, bytes, sha256);
+  }
+  return c.json({ uploaded: true, target_type: targetType, id, size_bytes: bytes.byteLength, sha256 }, 200);
+}
+
+app.put("/v1/artifacts/:artifactId/upload", async (c) => handleSignedUpload(c, "artifact", c.req.param("artifactId") ?? ""));
+app.put("/v1/inputs/:inputId/upload", async (c) => handleSignedUpload(c, "input", c.req.param("inputId") ?? ""));
+
+app.post("/v1/artifacts/confirm", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, ArtifactConfirmSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).confirmArtifactUpload(principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.delete("/v1/artifacts/:artifactId", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const artifactId = c.req.param("artifactId") ?? "";
+  const res = await getControlPlaneStub(c.env).deleteArtifact(artifactId, principal.operatorId);
+  if (res.status === 200 && res.r2Key && c.env.ARTIFACTS_R2) await c.env.ARTIFACTS_R2.delete(res.r2Key);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/missions", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, CreateMissionSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).createMission(principal, parsed.data);
+  return c.json(res.body, res.status as 201);
+});
+
+app.get("/v1/missions", requireAuth("any"), async (c) => {
+  const projectId = c.req.query("project_id") ?? null;
+  const limit = Number(c.req.query("limit") ?? "20") || 20;
+  const res = await getControlPlaneStub(c.env).listMissions(projectId, limit);
+  return c.json(res.body, res.status as 200);
+});
+
+app.get("/v1/missions/:missionId", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const missionId = c.req.param("missionId") ?? "";
+  const res = await getControlPlaneStub(c.env).getMission(missionId, principal);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/missions/:missionId/inputs", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const missionId = c.req.param("missionId") ?? "";
+  const parsed = parseJsonBody(c, CreateMissionInputSchema);
+  if (!parsed.ok) return parsed.response;
+  const stub = getControlPlaneStub(c.env);
+  const access = await stub.checkMissionInputAccess(missionId, principal);
+  if (!access.ok || !access.projectId) return c.json({ error: access.error ?? "ACCESS_DENIED" }, (access.status ?? 403) as 403);
+
+  const inputId = uid("inp");
+  const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+  if (parsed.data.source_type === "GOOGLE_DRIVE") {
+    if (!parsed.data.drive_url && !parsed.data.drive_file_id) return c.json({ error: "DRIVE_URL_OR_FILE_ID_REQUIRED" }, 400);
+    const driveUrl = parsed.data.drive_url ?? `https://drive.google.com/file/d/${parsed.data.drive_file_id}/view`;
+    const fileMatch = /\/d\/([A-Za-z0-9_-]{10,})/.exec(driveUrl) ?? /\/folders\/([A-Za-z0-9_-]{10,})/.exec(driveUrl);
+    const driveFileId = parsed.data.drive_file_id ?? fileMatch?.[1] ?? null;
+    const res = await stub.addMissionInputMetadataSync({
+      inputId, missionId, projectId: access.projectId, taskId: parsed.data.task_id ?? null,
+      sourceType: "GOOGLE_DRIVE", kind: parsed.data.kind, title: parsed.data.title, mimeType: parsed.data.mime_type,
+      storageBackend: "external_gdrive", storageKey: null, sha256: null, sizeBytes: 0,
+      driveUrl, driveFileId, extractionMetadata: parsed.data.extraction_metadata, uploadedBy: actorId,
+    });
+    return c.json(res.body, res.status as 201);
+  }
+
+  if (!parsed.data.content_base64) return c.json({ error: "CONTENT_BASE64_REQUIRED_FOR_DIRECT_UPLOAD" }, 400);
+  let bytes: Uint8Array;
+  try { bytes = base64ToUint8Array(parsed.data.content_base64); } catch { return c.json({ error: "INVALID_BASE64" }, 400); }
+  const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const sha256 = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const storageKey = `projects/${access.projectId}/inputs/${inputId}`;
+  if (c.env.ARTIFACTS_R2) {
+    await c.env.ARTIFACTS_R2.put(storageKey, bytes, { httpMetadata: { contentType: parsed.data.mime_type }, customMetadata: { sha256, project_id: access.projectId } });
+  }
+  const res = await stub.addMissionInputMetadataSync({
+    inputId, missionId, projectId: access.projectId, taskId: parsed.data.task_id ?? null,
+    sourceType: "DIRECT_UPLOAD", kind: parsed.data.kind, title: parsed.data.title, mimeType: parsed.data.mime_type,
+    storageBackend: "r2", storageKey, sha256, sizeBytes: bytes.byteLength,
+    driveUrl: null, driveFileId: null, extractionMetadata: parsed.data.extraction_metadata, uploadedBy: actorId,
+  });
+  return c.json(res.body, res.status as 201);
+});
+
+app.patch("/v1/inputs/:inputId/extraction", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const inputId = c.req.param("inputId") ?? "";
+  const parsed = parseJsonBody(c, UpdateInputExtractionSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).updateInputExtraction(inputId, principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.get("/v1/inputs/:inputId/download", requireAuth("any"), async (c) => {
+  const inputId = c.req.param("inputId") ?? "";
+  const inp = await getControlPlaneStub(c.env).getInputForDownload(inputId);
+  if (!inp) return c.json({ error: "INPUT_ARTIFACT_NOT_FOUND" }, 404);
+  if (inp.source_type === "GOOGLE_DRIVE") return c.json({ input_id: inp.id, source_type: inp.source_type, drive_url: inp.drive_url }, 200);
+  if (inp.storage_key && c.env.ARTIFACTS_R2) {
+    const obj = await c.env.ARTIFACTS_R2.get(inp.storage_key);
+    if (!obj) return c.json({ error: "INPUT_BLOB_MISSING" }, 404);
+    const safeFilename = inp.title.replace(/[^\w.\- ]+/g, "_").trim() || inputId;
+    return new Response(obj.body, { status: 200, headers: { "Content-Type": inp.mime_type, "Content-Disposition": `attachment; filename="${safeFilename}"`, "X-Content-Type-Options": "nosniff" } });
+  }
+  return c.json({ error: "INPUT_STORAGE_UNAVAILABLE" }, 500);
+});
+
+app.post("/v1/optimization-proposals", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, CreateOptimizationProposalSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).createOptimizationProposal(principal, parsed.data);
+  return c.json(res.body, res.status as 201);
+});
+
+app.post("/v1/optimization-proposals/:proposalId/qa-verify", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const proposalId = c.req.param("proposalId") ?? "";
+  const parsed = parseJsonBody(c, QaVerifyProposalSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).qaVerifyOptimizationProposal(proposalId, principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/optimization-proposals/:proposalId/decide", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const proposalId = c.req.param("proposalId") ?? "";
+  const parsed = parseJsonBody(c, DecideOptimizationProposalSchema);
+  if (!parsed.ok) return parsed.response;
+  const res = await getControlPlaneStub(c.env).decideOptimizationProposal(proposalId, principal.operatorId, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.get("/v1/operator/inbox", requireAuth("operator"), async (c) => {
+  const res = await getControlPlaneStub(c.env).getOperatorInbox();
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/admin/memory/backfill-v2", requireAuth("operator"), async (c) => {
+  const principal = c.get("principal");
+  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const raw = c.get("rawBody") ?? "";
+  let body: { batch_size?: number; cursor?: string | null } = {};
+  if (raw.trim().length > 0) {
+    try { body = JSON.parse(raw); } catch { return c.json({ error: "INVALID_JSON" }, 400); }
+  }
+  const res = await getControlPlaneStub(c.env).backfillVectorizeV2(principal.operatorId, body);
+  return c.json(res.body, res.status as 200);
+});
+
 export default app;

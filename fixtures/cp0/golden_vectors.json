@@ -90,7 +90,10 @@
     "waiting_approval",
     "approval_expired",
     "policy_blocked",
-    "budget_exceeded"
+    "budget_exceeded",
+    "qa_reviewed",
+    "dag_unblocked",
+    "cancelled"
   ],
   "rfc3339_utc_boundary": {
     "epoch_ms": 1797160800456,

@@ -219,7 +219,7 @@ describe("05 - Dynamic Nodes, Flexible Roles, Migration & Disabled Guard", () =>
           updated_at TEXT NOT NULL
         );
       `);
-      state.storage.sql.exec(`INSERT INTO tasks_legacy SELECT * FROM tasks;`);
+      state.storage.sql.exec(`INSERT INTO tasks_legacy SELECT id, project_id, parent_task_id, idempotency_key, protocol_version, context_hash, allow_cache, cache_expires_at, target_role, failover_eligible, assigned_node_id, status, side_effect_risk, priority, objective, context_json, acceptance_json, constraints_json, output_limit_words, token_budget, reserved_tokens, token_used, lease_duration_secs, max_runtime_secs, started_at, attempt_count, max_attempts, fencing_token, lease_token_hash, lease_expires_at, result_hash, result_json, available_at, deadline_at, created_at, updated_at FROM tasks;`);
       state.storage.sql.exec(`DROP TABLE tasks;`);
       state.storage.sql.exec(`ALTER TABLE tasks_legacy RENAME TO tasks;`);
       state.storage.sql.exec(`PRAGMA foreign_keys = ON`);

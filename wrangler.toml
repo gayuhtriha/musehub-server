@@ -23,7 +23,7 @@ bucket_name = "musehub-artifacts-prod"
 
 [[vectorize]]
 binding = "MEMORY_VECTORIZE"
-index_name = "musehub-memory-v1"
+index_name = "musehub-memory-v2"
 
 [ai]
 binding = "AI"
