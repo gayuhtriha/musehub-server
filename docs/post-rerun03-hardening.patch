@@ -1,0 +1,601 @@
+diff --git a/clients/node-helper/musehub_helper.py b/clients/node-helper/musehub_helper.py
+index e2a67df..afe67d6 100755
+--- a/clients/node-helper/musehub_helper.py
++++ b/clients/node-helper/musehub_helper.py
+@@ -310,8 +310,28 @@ def cmd_claim(args: argparse.Namespace) -> int:
+     store = CheckpointStore(state_dir, node_id)
+     try:
+         state = reconcile_pending(store, api_url, node_key)
+-        if state.get("active_lease"):
+-            return 0
++        active_lease = state.get("active_lease")
++        if active_lease:
++            lease_task_id = active_lease.get("task_id") if isinstance(active_lease, dict) else None
++            if not lease_task_id:
++                store.write_atomic({})
++                state = {}
++            else:
++                t_status, t_resp = http_json(
++                    "GET", f"{api_url}/v1/tasks/{lease_task_id}", node_key=node_key
++                )
++                if t_status == 404 or (
++                    t_status == 200
++                    and t_resp.get("status") in ("cancelled", "superseded", "completed", "approved", "failed")
++                ):
++                    store.write_atomic({})
++                    state = {}
++                elif t_status == 200:
++                    return 0
++                else:
++                    raise RuntimeError(
++                        f"Failed to verify active_lease task status ({lease_task_id}): HTTP {t_status}"
++                    )
+ 
+         status, resp = http_json(
+             "POST", f"{api_url}/v1/nodes/{node_id}/claim", node_key=node_key
+diff --git a/src/do/ControlPlaneDO.ts b/src/do/ControlPlaneDO.ts
+index ce8455c..91ae40f 100644
+--- a/src/do/ControlPlaneDO.ts
++++ b/src/do/ControlPlaneDO.ts
+@@ -1415,9 +1415,16 @@ export class ControlPlaneDO extends DurableObject<Env> {
+         }
+       }
+       const depSpecs = Array.from(depSpecsMap.values());
+-      const dependsOn = depSpecs.map((d) => d.task_id);
+-      let hasUnsatisfiedDeps = false;
+-      const depStatuses: Array<{ id: string; requiredStatus: "completed" | "approved"; satisfied: boolean }> = [];
++      const depStatusMap = new Map<string, { id: string; requiredStatus: "completed" | "approved"; satisfied: boolean }>();
++      const upsertDepStatus = (id: string, requiredStatus: "completed" | "approved", satisfied: boolean) => {
++        const existing = depStatusMap.get(id);
++        if (!existing) {
++          depStatusMap.set(id, { id, requiredStatus, satisfied });
++        } else if (requiredStatus === "approved" && existing.requiredStatus !== "approved") {
++          depStatusMap.set(id, { id, requiredStatus: "approved", satisfied });
++        }
++      };
++
+       for (const spec of depSpecs) {
+         const depId = spec.task_id;
+         const depTask = this.sql.exec<{ id: string; project_id: string; target_role: string; context_json: string; status: string; qa_status: string; quality_score: number | null }>(
+@@ -1431,7 +1438,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
+         }
+ 
+         let requiredStatus: "completed" | "approved";
+-        if (spec.condition) {
++        if (input.target_role !== "qa" && depTask.target_role === "qa") {
++          requiredStatus = "approved";
++        } else if (spec.condition) {
+           requiredStatus = spec.condition;
+         } else if (spec.require_qa_approval !== undefined) {
+           requiredStatus = spec.require_qa_approval ? "approved" : "completed";
+@@ -1452,9 +1461,25 @@ export class ControlPlaneDO extends DurableObject<Env> {
+         const satisfied = requiredStatus === "completed"
+           ? (depTask.status === "completed" || depTask.status === "approved")
+           : (depTask.status === "approved" && depTask.qa_status === "approved" && depTask.quality_score !== null);
+-        if (!satisfied) hasUnsatisfiedDeps = true;
+-        depStatuses.push({ id: depId, requiredStatus, satisfied });
++        upsertDepStatus(depId, requiredStatus, satisfied);
++
++        if (input.target_role !== "qa" && depTask.target_role === "qa") {
++          const auditedProducers = this.sql.exec<{ id: string; status: string; qa_status: string; quality_score: number | null }>(
++            `SELECT u.id, u.status, u.qa_status, u.quality_score
++             FROM task_dependencies td
++             JOIN tasks u ON u.id = td.depends_on_task_id
++             WHERE td.task_id = ? AND u.target_role NOT IN ('qa', 'planner', 'ingestion')`,
++            depId
++          ).toArray();
++          for (const prod of auditedProducers) {
++            const prodSatisfied = prod.status === "approved" && prod.qa_status === "approved" && prod.quality_score !== null;
++            upsertDepStatus(prod.id, "approved", prodSatisfied);
++          }
++        }
+       }
++      const depStatuses = Array.from(depStatusMap.values());
++      const dependsOn = depStatuses.map((d) => d.id);
++      const hasUnsatisfiedDeps = depStatuses.some((d) => !d.satisfied);
+ 
+       const taskId = uid("tsk");
+       if (dependsOn.length > 0 && this.wouldCreateDependencyCycleSync(taskId, dependsOn)) {
+@@ -2506,7 +2531,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
+     taskId: string,
+     sizeBytes: number,
+     maxProjectBytes = 50 * 1024 * 1024
+-  ): Promise<{ ok: boolean; status?: number; error?: string }> {
++  ): Promise<{ ok: boolean; status?: number; error?: string; runId?: string | null }> {
+     return this.ctx.storage.transactionSync(() => {
+       const proj = this.sql
+         .exec<{ id: string; artifact_bytes_used: number }>(
+@@ -2524,14 +2549,14 @@ export class ControlPlaneDO extends DurableObject<Env> {
+       }
+ 
+       const t = this.sql
+-        .exec<{ id: string }>(`SELECT id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, taskId, projectId)
++        .exec<{ id: string; run_id: string | null }>(`SELECT id, run_id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, taskId, projectId)
+         .toArray()[0];
+       if (!t) return { ok: false, status: 404, error: "TASK_NOT_FOUND" };
+ 
+       if (proj.artifact_bytes_used + sizeBytes > maxProjectBytes) {
+         return { ok: false, status: 413, error: "PROJECT_ARTIFACT_QUOTA_EXCEEDED" };
+       }
+-      return { ok: true };
++      return { ok: true, runId: t.run_id ?? null };
+     });
+   }
+ 
+@@ -4058,6 +4083,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
+     });
+     if (authErr) return authErr;
+ 
++    const topWorkstream = input.workstream?.trim() || undefined;
++    const filterRunId = input.filters?.run_id?.trim() || undefined;
++    if (topWorkstream && filterRunId && topWorkstream !== filterRunId) {
++      return {
++        status: 400,
++        body: {
++          error: "CONFLICTING_RUN_ISOLATION",
++          message: "Top-level workstream conflicts with filters.run_id",
++        },
++      };
++    }
++    const effectiveRunId = filterRunId ?? topWorkstream;
++
+     const vecScores = new Map<string, number>();
+     const searchMode = this.env.MEMORY_SEARCH_MODE ?? "fts5";
+     const indexReady = this.env.VECTORIZE_INDEX_READY === "true";
+@@ -4105,7 +4143,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
+ 
+       const filterClauses: string[] = [];
+       const filterArgs: any[] = [];
+-      if (input.filters?.run_id) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(input.filters.run_id); }
++      if (effectiveRunId) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(effectiveRunId); }
+       if (input.filters?.mission_type) { filterClauses.push(`AND mission_type = ?`); filterArgs.push(input.filters.mission_type); }
+       if (input.filters?.tool_used) { filterClauses.push(`AND tool_used = ?`); filterArgs.push(input.filters.tool_used); }
+       if (input.filters?.sop_locked !== undefined) { filterClauses.push(`AND sop_locked = ?`); filterArgs.push(input.filters.sop_locked ? 1 : 0); }
+diff --git a/src/worker.ts b/src/worker.ts
+index 298e038..adfc170 100644
+--- a/src/worker.ts
++++ b/src/worker.ts
+@@ -651,11 +651,12 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
+ 
+   const artifactId = uid("art");
+   const nodeId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
++  const effectiveRunId = parsed.data.run_id ?? elig.runId ?? null;
+   const storageBackend: "do_blob" | "r2" = mode === "r2" && c.env.ARTIFACTS_R2 ? "r2" : "do_blob";
+   const storageKey =
+     storageBackend === "r2"
+-      ? parsed.data.run_id
+-        ? `projects/${parsed.data.project_id}/runs/${parsed.data.run_id}/artifacts/${artifactId}`
++      ? effectiveRunId
++        ? `projects/${parsed.data.project_id}/runs/${effectiveRunId}/artifacts/${artifactId}`
+         : `projects/${parsed.data.project_id}/artifacts/${artifactId}`
+       : `do_blob:${artifactId}`;
+ 
+@@ -671,7 +672,7 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
+       artifactId,
+       projectId: parsed.data.project_id,
+       taskId: parsed.data.task_id,
+-      runId: parsed.data.run_id ?? null,
++      runId: effectiveRunId,
+       nodeId,
+       kind: parsed.data.kind,
+       title: parsed.data.title,
+diff --git a/test/04_production_r2_vectorize.test.ts b/test/04_production_r2_vectorize.test.ts
+index d6850a6..6abe245 100644
+--- a/test/04_production_r2_vectorize.test.ts
++++ b/test/04_production_r2_vectorize.test.ts
+@@ -271,4 +271,86 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
+     expect(badComp.status).toBe(409);
+     expect(((await badComp.json()) as any).error).toBe("STALE_FENCING_OR_LEASE");
+   });
++
++  it("Test 56: Worker POST /v1/artifacts inherits task.run_id for R2 storage_key and keeps legacy download compatibility", async () => {
++    const { operatorKey, researchKey, projectId } = await seedMvp();
++    const runId = "run_r2_consistency";
++    const cr = await api("/v1/tasks", {
++      method: "POST",
++      key: operatorKey,
++      body: { project_id: projectId, run_id: runId, target_role: "research", objective: "Worker R2 path" },
++    });
++    const { task_id } = (await cr.json()) as any;
++
++    const r2Store = new Map<string, Uint8Array>();
++    const mockR2 = {
++      put: async (key: string, val: Uint8Array) => { r2Store.set(key, val); },
++      get: async (key: string) => {
++        const data = r2Store.get(key);
++        return data ? { body: data } : null;
++      },
++      delete: async (key: string) => { r2Store.delete(key); },
++    } as unknown as R2Bucket;
++
++    const r2Env = { ...env, ARTIFACT_STORAGE_MODE: "r2", ARTIFACTS_R2: mockR2 };
++
++    // Worker uploads WITHOUT explicit run_id in body
++    const upRes = await worker.fetch(
++      new Request("https://example.com/v1/artifacts", {
++        method: "POST",
++        headers: { Authorization: `Bearer ${researchKey}`, "Content-Type": "application/json" },
++        body: JSON.stringify({
++          project_id: projectId,
++          task_id,
++          kind: "report",
++          title: "worker-out.md",
++          mime_type: "text/markdown",
++          content_base64: toBase64("# Worker output"),
++          summary: "Worker output",
++        }),
++      }),
++      r2Env
++    );
++    expect(upRes.status).toBe(201);
++    const upJson = (await upRes.json()) as any;
++    expect(upJson.storage_backend).toBe("r2");
++    expect(r2Store.has(`projects/${projectId}/runs/${runId}/artifacts/${upJson.artifact_id}`)).toBe(true);
++
++    // Backward compatibility: artifact without run_id uses legacy key projects/{project_id}/artifacts/{artifact_id} and downloads cleanly
++    const crNoRun = await api("/v1/tasks", {
++      method: "POST",
++      key: operatorKey,
++      body: { project_id: projectId, target_role: "research", objective: "Legacy R2 path without run_id" },
++    });
++    const { task_id: taskNoRunId } = (await crNoRun.json()) as any;
++    const upLegacyRes = await worker.fetch(
++      new Request("https://example.com/v1/artifacts", {
++        method: "POST",
++        headers: { Authorization: `Bearer ${researchKey}`, "Content-Type": "application/json" },
++        body: JSON.stringify({
++          project_id: projectId,
++          task_id: taskNoRunId,
++          kind: "report",
++          title: "legacy.txt",
++          mime_type: "text/plain",
++          content_base64: toBase64("legacy payload"),
++          summary: "legacy",
++        }),
++      }),
++      r2Env
++    );
++    expect(upLegacyRes.status).toBe(201);
++    const upLegacyJson = (await upLegacyRes.json()) as any;
++    expect(r2Store.has(`projects/${projectId}/artifacts/${upLegacyJson.artifact_id}`)).toBe(true);
++
++    const metaLegacy = await worker.fetch(
++      new Request(`https://example.com/v1/artifacts/${upLegacyJson.artifact_id}`, { headers: { Authorization: `Bearer ${operatorKey}` } }),
++      r2Env
++    );
++    expect(metaLegacy.status).toBe(200);
++    const metaLegacyJson = (await metaLegacy.json()) as any;
++    const dlLegacy = await worker.fetch(new Request(`https://example.com${metaLegacyJson.download_url}`), r2Env);
++    expect(dlLegacy.status).toBe(200);
++    expect(await dlLegacy.text()).toBe("legacy payload");
++  });
+ });
+diff --git a/test/07_p0_p1_parallel_hardgate.test.ts b/test/07_p0_p1_parallel_hardgate.test.ts
+index b69b66b..3a0a877 100644
+--- a/test/07_p0_p1_parallel_hardgate.test.ts
++++ b/test/07_p0_p1_parallel_hardgate.test.ts
+@@ -624,4 +624,187 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
+     const opRes = await api("/v1/nodes", { key: env.operatorKey });
+     expect(opRes.status).toBe(200);
+   });
++
++  it("Test 57 (Post-Rerun03): POST /v1/memory/search enforces top-level workstream as run_id isolation and rejects conflicting workstream vs filters.run_id", async () => {
++    const env = await seedMvp();
++    const memA = await api("/v1/memory/propose", {
++      method: "POST",
++      key: env.operatorKey,
++      body: {
++        project_id: env.projectId,
++        run_id: "pilot-adaptive-01",
++        workstream: "pilot-adaptive-01",
++        scope: "project",
++        memory_type: "decision",
++        title: "Temuan Lama Pilot 01",
++        summary_compact: "Data lama khusus pilot-adaptive-01",
++        content: "Data lama khusus pilot-adaptive-01 yang tidak boleh bocor ke run lain.",
++        confidence: 0.9,
++      },
++    });
++    expect(memA.status).toBe(201);
++    const memABody = (await memA.json()) as { memory_id: string };
++    const promA = await api(`/v1/memory/${memABody.memory_id}/promote`, {
++      method: "POST",
++      key: env.plannerKey,
++      body: { status: "active", reason: "promote pilot 01" },
++    });
++    expect(promA.status).toBe(200);
++
++    // Searching with top-level workstream="rerun-03" must isolate out pilot-adaptive-01
++    const sOther = await api("/v1/memory/search", {
++      method: "POST",
++      key: env.researchKey,
++      body: {
++        project_id: env.projectId,
++        query: "pilot-adaptive-01",
++        workstream: "rerun-03",
++      },
++    });
++    expect(sOther.status).toBe(200);
++    const sOtherBody = (await sOther.json()) as { items: unknown[] };
++    expect(sOtherBody.items.length).toBe(0);
++
++    // Searching with top-level workstream="pilot-adaptive-01" finds it
++    const sSame = await api("/v1/memory/search", {
++      method: "POST",
++      key: env.researchKey,
++      body: {
++        project_id: env.projectId,
++        query: "pilot-adaptive-01",
++        workstream: "pilot-adaptive-01",
++      },
++    });
++    expect(sSame.status).toBe(200);
++    const sSameBody = (await sSame.json()) as { items: Array<{ id: string }> };
++    expect(sSameBody.items.some((x) => x.id === memABody.memory_id)).toBe(true);
++
++    // Conflicting top-level workstream vs filters.run_id -> 400 Bad Request
++    const sConflict = await api("/v1/memory/search", {
++      method: "POST",
++      key: env.researchKey,
++      body: {
++        project_id: env.projectId,
++        query: "pilot-adaptive-01",
++        workstream: "rerun-03",
++        filters: { run_id: "pilot-adaptive-01" },
++      },
++    });
++    expect(sConflict.status).toBe(400);
++    const sConflictBody = (await sConflict.json()) as { error: string };
++    expect(sConflictBody.error).toBe("CONFLICTING_RUN_ISOLATION");
++  });
++
++  it("Test 58 (Post-Rerun03): Non-QA task depending only on QA task ID cannot downgrade to completed and enforces producer approved", async () => {
++    const env = await seedMvp();
++    const _archKey = await registerTestNode(env.operatorKey, env.projectId, "CTR-03", "architecture", "Architecture");
++    const qaKey = await registerTestNode(env.operatorKey, env.projectId, "CTR-04", "qa", "Validator QA");
++    const runId = "run_qa_hardening";
++
++    // 1. Producer task (research)
++    const prodRes = await api("/v1/tasks", {
++      method: "POST",
++      key: env.plannerKey,
++      body: {
++        project_id: env.projectId,
++        run_id: runId,
++        target_role: "research",
++        objective: "Produce blueprint",
++        context_hash: await sha256Hex("prod-qa-h"),
++      },
++    });
++    expect(prodRes.status).toBe(201);
++    const prod = (await prodRes.json()) as { task_id: string };
++
++    // 2. QA task depending on producer
++    const qaRes = await api("/v1/tasks", {
++      method: "POST",
++      key: env.plannerKey,
++      body: {
++        project_id: env.projectId,
++        run_id: runId,
++        target_role: "qa",
++        depends_on: [prod.task_id],
++        objective: "Audit blueprint",
++        context_hash: await sha256Hex("qa-qa-h"),
++      },
++    });
++    expect(qaRes.status).toBe(201);
++    const qa = (await qaRes.json()) as { task_id: string };
++
++    // 3. Downstream non-QA task depending ONLY on qa.task_id (even attempting condition=completed)
++    const downRes = await api("/v1/tasks", {
++      method: "POST",
++      key: env.plannerKey,
++      body: {
++        project_id: env.projectId,
++        run_id: runId,
++        target_role: "architecture",
++        depends_on: [{ task_id: qa.task_id, condition: "completed" }],
++        objective: "Render after QA",
++        context_hash: await sha256Hex("down-qa-h"),
++      },
++    });
++    expect(downRes.status).toBe(201);
++    const down = (await downRes.json()) as { task_id: string; status: string };
++    expect(down.status).toBe("blocked");
++
++    // Inspect downstream dependencies: both qa and producer must require 'approved'
++    const downGet = await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey });
++    const downGetBody = (await downGet.json()) as {
++      depends_on: Array<{ upstream_task_id: string; condition: string }>;
++    };
++    const condMap = Object.fromEntries(downGetBody.depends_on.map((d) => [d.upstream_task_id, d.condition]));
++    expect(condMap[qa.task_id]).toBe("approved");
++    expect(condMap[prod.task_id]).toBe("approved");
++
++    // Complete producer -> QA unblocks, downstream stays blocked
++    const cProd1 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
++    const cProd1Body = (await cProd1.json()) as { task_id: string; fencing_token: number; lease_token: string };
++    await api(`/v1/tasks/${cProd1Body.task_id}/complete`, {
++      method: "POST",
++      key: env.researchKey,
++      headers: { "X-Lease-Token": cProd1Body.lease_token },
++      body: { fencing_token: cProd1Body.fencing_token, result: { draft: 1 } },
++    });
++
++    // QA completes with REVISION_REQUESTED -> qa.status is 'completed', NOT 'approved' -> downstream MUST stay blocked!
++    const cQa1 = await api("/v1/nodes/CTR-04/claim", { method: "POST", key: qaKey, body: {} });
++    const cQa1Body = (await cQa1.json()) as { task_id: string; fencing_token: number; lease_token: string };
++    await api(`/v1/tasks/${cQa1Body.task_id}/complete`, {
++      method: "POST",
++      key: qaKey,
++      headers: { "X-Lease-Token": cQa1Body.lease_token },
++      body: { fencing_token: cQa1Body.fencing_token, result: { decision: "REVISION_REQUESTED", quality_score: 65.0 } },
++    });
++
++    const downAfterRev = (await (await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey })).json()) as { status: string };
++    expect(downAfterRev.status).toBe("blocked");
++
++    // Re-complete producer and approve via QA -> downstream unblocks!
++    const cProd2 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
++    const cProd2Body = (await cProd2.json()) as { task_id: string; fencing_token: number; lease_token: string };
++    await api(`/v1/tasks/${cProd2Body.task_id}/complete`, {
++      method: "POST",
++      key: env.researchKey,
++      headers: { "X-Lease-Token": cProd2Body.lease_token },
++      body: { fencing_token: cProd2Body.fencing_token, result: { draft: 2 } },
++    });
++
++    const qaApprove = await api(`/v1/tasks/${qa.task_id}/qa-review`, {
++      method: "POST",
++      key: qaKey,
++      body: { decision: "APPROVED", quality_score: 92.0, notes: "LGTM" },
++    });
++    expect(qaApprove.status).toBe(200);
++    const prodApprove = await api(`/v1/tasks/${prod.task_id}/qa-review`, {
++      method: "POST",
++      key: qaKey,
++      body: { decision: "APPROVED", quality_score: 92.0, notes: "LGTM" },
++    });
++    expect(prodApprove.status).toBe(200);
++
++    const downFinal = (await (await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey })).json()) as { status: string };
++    expect(downFinal.status).toBe("queued");
++  });
+ });
+diff --git a/test/test_musehub_helper.py b/test/test_musehub_helper.py
+new file mode 100644
+index 0000000..bed939c
+--- /dev/null
++++ b/test/test_musehub_helper.py
+@@ -0,0 +1,131 @@
++import argparse
++import io
++import json
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++REPO_ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(REPO_ROOT / "clients" / "node-helper"))
++
++import musehub_helper  # noqa: E402
++
++
++class MusehubHelperStaleCheckpointTest(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = tempfile.TemporaryDirectory()
++        self.state_dir = Path(self.tmp.name)
++        self.env_patch = patch.dict(
++            os.environ,
++            {
++                "MUSEHUB_API_URL": "https://musehub.example.test",
++                "MUSEHUB_NODE_ID": "CTR-02",
++                "MUSEHUB_NODE_KEY": "test_node_key",
++                "MUSEHUB_STATE_DIR": str(self.state_dir),
++            },
++        )
++        self.env_patch.start()
++
++    def tearDown(self) -> None:
++        self.env_patch.stop()
++        self.tmp.cleanup()
++
++    def _write_stale_checkpoint(self, task_id: str = "tsk_stale_01") -> Path:
++        ckpt_path = self.state_dir / "CTR-02.checkpoint.json"
++        ckpt_path.write_text(
++            json.dumps(
++                {
++                    "active_lease": {
++                        "task_id": task_id,
++                        "project_id": "prj_01",
++                        "role": "research",
++                        "fencing_token": 1,
++                        "lease_token": "secret_lease_tok",
++                        "lease_expires_at": "2026-01-01T00:00:00Z",
++                    }
++                }
++            ),
++            encoding="utf-8",
++        )
++        return ckpt_path
++
++    def test_stale_terminal_statuses_reset_and_claim(self) -> None:
++        for terminal_status in ("cancelled", "superseded", "completed", "approved", "failed"):
++            with self.subTest(status=terminal_status):
++                ckpt_path = self._write_stale_checkpoint("tsk_stale_01")
++                calls = []
++
++                def fake_http_json(method, url, node_key=None, body=None, lease_token=None, timeout=30, retry_on_timeout=True):
++                    calls.append((method, url))
++                    if method == "GET" and url.endswith("/v1/tasks/tsk_stale_01"):
++                        return 200, {"id": "tsk_stale_01", "status": terminal_status}
++                    if method == "POST" and url.endswith("/v1/nodes/CTR-02/claim"):
++                        return 200, {
++                            "task_id": "tsk_new_02",
++                            "project_id": "prj_01",
++                            "role": "research",
++                            "fencing_token": 2,
++                            "lease_token": "new_lease_tok",
++                            "lease_expires_at": "2026-12-31T00:00:00Z",
++                        }
++                    raise AssertionError(f"Unexpected call: {method} {url}")
++
++                stdout_buf = io.StringIO()
++                with patch.object(musehub_helper, "http_json", side_effect=fake_http_json), patch.object(
++                    sys, "stdout", stdout_buf
++                ):
++                    rc = musehub_helper.cmd_claim(argparse.Namespace(on_task_cmd=None))
++
++                self.assertEqual(rc, 0)
++                self.assertEqual(
++                    calls,
++                    [
++                        ("GET", "https://musehub.example.test/v1/tasks/tsk_stale_01"),
++                        ("POST", "https://musehub.example.test/v1/nodes/CTR-02/claim"),
++                    ],
++                )
++                out_json = json.loads(stdout_buf.getvalue().strip())
++                self.assertEqual(out_json["task_id"], "tsk_new_02")
++                saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
++                self.assertEqual(saved["active_lease"]["task_id"], "tsk_new_02")
++
++    def test_stale_terminal_with_empty_queue_resets_checkpoint_to_empty(self) -> None:
++        ckpt_path = self._write_stale_checkpoint("tsk_stale_01")
++
++        def fake_http_json(method, url, **kwargs):
++            if method == "GET" and url.endswith("/v1/tasks/tsk_stale_01"):
++                return 200, {"id": "tsk_stale_01", "status": "cancelled"}
++            if method == "POST" and url.endswith("/v1/nodes/CTR-02/claim"):
++                return 204, {}
++            raise AssertionError(f"Unexpected call: {method} {url}")
++
++        with patch.object(musehub_helper, "http_json", side_effect=fake_http_json):
++            rc = musehub_helper.cmd_claim(argparse.Namespace(on_task_cmd=None))
++
++        self.assertEqual(rc, 0)
++        self.assertEqual(json.loads(ckpt_path.read_text(encoding="utf-8")), {})
++
++    def test_active_lease_still_running_skips_claim(self) -> None:
++        ckpt_path = self._write_stale_checkpoint("tsk_running_01")
++        calls = []
++
++        def fake_http_json(method, url, **kwargs):
++            calls.append((method, url))
++            if method == "GET" and url.endswith("/v1/tasks/tsk_running_01"):
++                return 200, {"id": "tsk_running_01", "status": "running"}
++            raise AssertionError(f"Unexpected call: {method} {url}")
++
++        with patch.object(musehub_helper, "http_json", side_effect=fake_http_json):
++            rc = musehub_helper.cmd_claim(argparse.Namespace(on_task_cmd=None))
++
++        self.assertEqual(rc, 0)
++        self.assertEqual(calls, [("GET", "https://musehub.example.test/v1/tasks/tsk_running_01")])
++        saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
++        self.assertEqual(saved["active_lease"]["task_id"], "tsk_running_01")
++
++
++if __name__ == "__main__":
++    unittest.main()

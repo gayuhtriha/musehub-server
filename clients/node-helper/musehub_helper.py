@@ -310,8 +310,28 @@ def cmd_claim(args: argparse.Namespace) -> int:
     store = CheckpointStore(state_dir, node_id)
     try:
         state = reconcile_pending(store, api_url, node_key)
-        if state.get("active_lease"):
-            return 0
+        active_lease = state.get("active_lease")
+        if active_lease:
+            lease_task_id = active_lease.get("task_id") if isinstance(active_lease, dict) else None
+            if not lease_task_id:
+                store.write_atomic({})
+                state = {}
+            else:
+                t_status, t_resp = http_json(
+                    "GET", f"{api_url}/v1/tasks/{lease_task_id}", node_key=node_key
+                )
+                if t_status == 404 or (
+                    t_status == 200
+                    and t_resp.get("status") in ("cancelled", "superseded", "completed", "approved", "failed")
+                ):
+                    store.write_atomic({})
+                    state = {}
+                elif t_status == 200:
+                    return 0
+                else:
+                    raise RuntimeError(
+                        f"Failed to verify active_lease task status ({lease_task_id}): HTTP {t_status}"
+                    )
 
         status, resp = http_json(
             "POST", f"{api_url}/v1/nodes/{node_id}/claim", node_key=node_key

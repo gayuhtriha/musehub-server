@@ -590,4 +590,221 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     expect(fbMap[stage3Tasks["run_par_a_01"]!]!.blocked_reason).toBeNull();
     expect(fbMap[stage3Tasks["run_par_a_01"]!]!.depends_on.length).toBe(1);
   });
+
+  it("Test 56: GET /v1/nodes returns read-only node status for planner & operator without credentials, and rejects non-planner workers", async () => {
+    const env = await seedMvp();
+    await api("/v1/nodes/CTR-02/heartbeat", {
+      method: "POST",
+      key: env.researchKey,
+      body: { skills: ["agent_reach"] },
+    });
+
+    // Non-planner worker (CTR-02) is rejected with 403
+    const workerRes = await api("/v1/nodes", { key: env.researchKey });
+    expect(workerRes.status).toBe(403);
+
+    // Planner (CTR-01) can read node statuses
+    const plannerRes = await api("/v1/nodes", { key: env.plannerKey });
+    expect(plannerRes.status).toBe(200);
+    const plannerBody = (await plannerRes.json()) as {
+      cluster_workload_mode: string;
+      items: Array<Record<string, unknown>>;
+    };
+    const ctr02 = plannerBody.items.find((n) => n.node_id === "CTR-02")!;
+    expect(ctr02).toBeDefined();
+    expect(ctr02.role).toBe("research");
+    expect(ctr02.liveness).toBe("online");
+    expect(ctr02.mode).toBeDefined();
+    expect(ctr02.skills).toEqual(["agent_reach"]);
+    expect(ctr02.active_task_id).toBeNull();
+    expect(ctr02.api_key_hash).toBeUndefined();
+    expect(ctr02.api_key).toBeUndefined();
+
+    // Operator can also read node statuses
+    const opRes = await api("/v1/nodes", { key: env.operatorKey });
+    expect(opRes.status).toBe(200);
+  });
+
+  it("Test 57 (Post-Rerun03): POST /v1/memory/search enforces top-level workstream as run_id isolation and rejects conflicting workstream vs filters.run_id", async () => {
+    const env = await seedMvp();
+    const memA = await api("/v1/memory/propose", {
+      method: "POST",
+      key: env.operatorKey,
+      body: {
+        project_id: env.projectId,
+        run_id: "pilot-adaptive-01",
+        workstream: "pilot-adaptive-01",
+        scope: "project",
+        memory_type: "decision",
+        title: "Temuan Lama Pilot 01",
+        summary_compact: "Data lama khusus pilot-adaptive-01",
+        content: "Data lama khusus pilot-adaptive-01 yang tidak boleh bocor ke run lain.",
+        confidence: 0.9,
+      },
+    });
+    expect(memA.status).toBe(201);
+    const memABody = (await memA.json()) as { memory_id: string };
+    const promA = await api(`/v1/memory/${memABody.memory_id}/promote`, {
+      method: "POST",
+      key: env.plannerKey,
+      body: { status: "active", reason: "promote pilot 01" },
+    });
+    expect(promA.status).toBe(200);
+
+    // Searching with top-level workstream="rerun-03" must isolate out pilot-adaptive-01
+    const sOther = await api("/v1/memory/search", {
+      method: "POST",
+      key: env.researchKey,
+      body: {
+        project_id: env.projectId,
+        query: "pilot-adaptive-01",
+        workstream: "rerun-03",
+      },
+    });
+    expect(sOther.status).toBe(200);
+    const sOtherBody = (await sOther.json()) as { items: unknown[] };
+    expect(sOtherBody.items.length).toBe(0);
+
+    // Searching with top-level workstream="pilot-adaptive-01" finds it
+    const sSame = await api("/v1/memory/search", {
+      method: "POST",
+      key: env.researchKey,
+      body: {
+        project_id: env.projectId,
+        query: "pilot-adaptive-01",
+        workstream: "pilot-adaptive-01",
+      },
+    });
+    expect(sSame.status).toBe(200);
+    const sSameBody = (await sSame.json()) as { items: Array<{ id: string }> };
+    expect(sSameBody.items.some((x) => x.id === memABody.memory_id)).toBe(true);
+
+    // Conflicting top-level workstream vs filters.run_id -> 400 Bad Request
+    const sConflict = await api("/v1/memory/search", {
+      method: "POST",
+      key: env.researchKey,
+      body: {
+        project_id: env.projectId,
+        query: "pilot-adaptive-01",
+        workstream: "rerun-03",
+        filters: { run_id: "pilot-adaptive-01" },
+      },
+    });
+    expect(sConflict.status).toBe(400);
+    const sConflictBody = (await sConflict.json()) as { error: string };
+    expect(sConflictBody.error).toBe("CONFLICTING_RUN_ISOLATION");
+  });
+
+  it("Test 58 (Post-Rerun03): Non-QA task depending only on QA task ID cannot downgrade to completed and enforces producer approved", async () => {
+    const env = await seedMvp();
+    const _archKey = await registerTestNode(env.operatorKey, env.projectId, "CTR-03", "architecture", "Architecture");
+    const qaKey = await registerTestNode(env.operatorKey, env.projectId, "CTR-04", "qa", "Validator QA");
+    const runId = "run_qa_hardening";
+
+    // 1. Producer task (research)
+    const prodRes = await api("/v1/tasks", {
+      method: "POST",
+      key: env.plannerKey,
+      body: {
+        project_id: env.projectId,
+        run_id: runId,
+        target_role: "research",
+        objective: "Produce blueprint",
+        context_hash: await sha256Hex("prod-qa-h"),
+      },
+    });
+    expect(prodRes.status).toBe(201);
+    const prod = (await prodRes.json()) as { task_id: string };
+
+    // 2. QA task depending on producer
+    const qaRes = await api("/v1/tasks", {
+      method: "POST",
+      key: env.plannerKey,
+      body: {
+        project_id: env.projectId,
+        run_id: runId,
+        target_role: "qa",
+        depends_on: [prod.task_id],
+        objective: "Audit blueprint",
+        context_hash: await sha256Hex("qa-qa-h"),
+      },
+    });
+    expect(qaRes.status).toBe(201);
+    const qa = (await qaRes.json()) as { task_id: string };
+
+    // 3. Downstream non-QA task depending ONLY on qa.task_id (even attempting condition=completed)
+    const downRes = await api("/v1/tasks", {
+      method: "POST",
+      key: env.plannerKey,
+      body: {
+        project_id: env.projectId,
+        run_id: runId,
+        target_role: "architecture",
+        depends_on: [{ task_id: qa.task_id, condition: "completed" }],
+        objective: "Render after QA",
+        context_hash: await sha256Hex("down-qa-h"),
+      },
+    });
+    expect(downRes.status).toBe(201);
+    const down = (await downRes.json()) as { task_id: string; status: string };
+    expect(down.status).toBe("blocked");
+
+    // Inspect downstream dependencies: both qa and producer must require 'approved'
+    const downGet = await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey });
+    const downGetBody = (await downGet.json()) as {
+      depends_on: Array<{ upstream_task_id: string; condition: string }>;
+    };
+    const condMap = Object.fromEntries(downGetBody.depends_on.map((d) => [d.upstream_task_id, d.condition]));
+    expect(condMap[qa.task_id]).toBe("approved");
+    expect(condMap[prod.task_id]).toBe("approved");
+
+    // Complete producer -> QA unblocks, downstream stays blocked
+    const cProd1 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
+    const cProd1Body = (await cProd1.json()) as { task_id: string; fencing_token: number; lease_token: string };
+    await api(`/v1/tasks/${cProd1Body.task_id}/complete`, {
+      method: "POST",
+      key: env.researchKey,
+      headers: { "X-Lease-Token": cProd1Body.lease_token },
+      body: { fencing_token: cProd1Body.fencing_token, result: { draft: 1 } },
+    });
+
+    // QA completes with REVISION_REQUESTED -> qa.status is 'completed', NOT 'approved' -> downstream MUST stay blocked!
+    const cQa1 = await api("/v1/nodes/CTR-04/claim", { method: "POST", key: qaKey, body: {} });
+    const cQa1Body = (await cQa1.json()) as { task_id: string; fencing_token: number; lease_token: string };
+    await api(`/v1/tasks/${cQa1Body.task_id}/complete`, {
+      method: "POST",
+      key: qaKey,
+      headers: { "X-Lease-Token": cQa1Body.lease_token },
+      body: { fencing_token: cQa1Body.fencing_token, result: { decision: "REVISION_REQUESTED", quality_score: 65.0 } },
+    });
+
+    const downAfterRev = (await (await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey })).json()) as { status: string };
+    expect(downAfterRev.status).toBe("blocked");
+
+    // Re-complete producer and approve via QA -> downstream unblocks!
+    const cProd2 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
+    const cProd2Body = (await cProd2.json()) as { task_id: string; fencing_token: number; lease_token: string };
+    await api(`/v1/tasks/${cProd2Body.task_id}/complete`, {
+      method: "POST",
+      key: env.researchKey,
+      headers: { "X-Lease-Token": cProd2Body.lease_token },
+      body: { fencing_token: cProd2Body.fencing_token, result: { draft: 2 } },
+    });
+
+    const qaApprove = await api(`/v1/tasks/${qa.task_id}/qa-review`, {
+      method: "POST",
+      key: qaKey,
+      body: { decision: "APPROVED", quality_score: 92.0, notes: "LGTM" },
+    });
+    expect(qaApprove.status).toBe(200);
+    const prodApprove = await api(`/v1/tasks/${prod.task_id}/qa-review`, {
+      method: "POST",
+      key: qaKey,
+      body: { decision: "APPROVED", quality_score: 92.0, notes: "LGTM" },
+    });
+    expect(prodApprove.status).toBe(200);
+
+    const downFinal = (await (await api(`/v1/tasks/${down.task_id}`, { key: env.plannerKey })).json()) as { status: string };
+    expect(downFinal.status).toBe("queued");
+  });
 });

@@ -271,4 +271,86 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
     expect(badComp.status).toBe(409);
     expect(((await badComp.json()) as any).error).toBe("STALE_FENCING_OR_LEASE");
   });
+
+  it("Test 56: Worker POST /v1/artifacts inherits task.run_id for R2 storage_key and keeps legacy download compatibility", async () => {
+    const { operatorKey, researchKey, projectId } = await seedMvp();
+    const runId = "run_r2_consistency";
+    const cr = await api("/v1/tasks", {
+      method: "POST",
+      key: operatorKey,
+      body: { project_id: projectId, run_id: runId, target_role: "research", objective: "Worker R2 path" },
+    });
+    const { task_id } = (await cr.json()) as any;
+
+    const r2Store = new Map<string, Uint8Array>();
+    const mockR2 = {
+      put: async (key: string, val: Uint8Array) => { r2Store.set(key, val); },
+      get: async (key: string) => {
+        const data = r2Store.get(key);
+        return data ? { body: data } : null;
+      },
+      delete: async (key: string) => { r2Store.delete(key); },
+    } as unknown as R2Bucket;
+
+    const r2Env = { ...env, ARTIFACT_STORAGE_MODE: "r2", ARTIFACTS_R2: mockR2 };
+
+    // Worker uploads WITHOUT explicit run_id in body
+    const upRes = await worker.fetch(
+      new Request("https://example.com/v1/artifacts", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${researchKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: projectId,
+          task_id,
+          kind: "report",
+          title: "worker-out.md",
+          mime_type: "text/markdown",
+          content_base64: toBase64("# Worker output"),
+          summary: "Worker output",
+        }),
+      }),
+      r2Env
+    );
+    expect(upRes.status).toBe(201);
+    const upJson = (await upRes.json()) as any;
+    expect(upJson.storage_backend).toBe("r2");
+    expect(r2Store.has(`projects/${projectId}/runs/${runId}/artifacts/${upJson.artifact_id}`)).toBe(true);
+
+    // Backward compatibility: artifact without run_id uses legacy key projects/{project_id}/artifacts/{artifact_id} and downloads cleanly
+    const crNoRun = await api("/v1/tasks", {
+      method: "POST",
+      key: operatorKey,
+      body: { project_id: projectId, target_role: "research", objective: "Legacy R2 path without run_id" },
+    });
+    const { task_id: taskNoRunId } = (await crNoRun.json()) as any;
+    const upLegacyRes = await worker.fetch(
+      new Request("https://example.com/v1/artifacts", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${researchKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: projectId,
+          task_id: taskNoRunId,
+          kind: "report",
+          title: "legacy.txt",
+          mime_type: "text/plain",
+          content_base64: toBase64("legacy payload"),
+          summary: "legacy",
+        }),
+      }),
+      r2Env
+    );
+    expect(upLegacyRes.status).toBe(201);
+    const upLegacyJson = (await upLegacyRes.json()) as any;
+    expect(r2Store.has(`projects/${projectId}/artifacts/${upLegacyJson.artifact_id}`)).toBe(true);
+
+    const metaLegacy = await worker.fetch(
+      new Request(`https://example.com/v1/artifacts/${upLegacyJson.artifact_id}`, { headers: { Authorization: `Bearer ${operatorKey}` } }),
+      r2Env
+    );
+    expect(metaLegacy.status).toBe(200);
+    const metaLegacyJson = (await metaLegacy.json()) as any;
+    const dlLegacy = await worker.fetch(new Request(`https://example.com${metaLegacyJson.download_url}`), r2Env);
+    expect(dlLegacy.status).toBe(200);
+    expect(await dlLegacy.text()).toBe("legacy payload");
+  });
 });

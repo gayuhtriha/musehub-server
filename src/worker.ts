@@ -346,6 +346,13 @@ app.post("/v1/admin/seed-mvp", async (c) => {
 });
 
 
+// Read-only node status list (Planner & Operator)
+app.get("/v1/nodes", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const res = await getControlPlaneStub(c.env).listNodes(principal);
+  return c.json(res.body, res.status as 200);
+});
+
 // Create dynamic node (Operator only)
 app.post("/v1/admin/nodes", requireAuth("operator"), async (c) => {
   const principal = c.get("principal");
@@ -644,11 +651,12 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
 
   const artifactId = uid("art");
   const nodeId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
+  const effectiveRunId = parsed.data.run_id ?? elig.runId ?? null;
   const storageBackend: "do_blob" | "r2" = mode === "r2" && c.env.ARTIFACTS_R2 ? "r2" : "do_blob";
   const storageKey =
     storageBackend === "r2"
-      ? parsed.data.run_id
-        ? `projects/${parsed.data.project_id}/runs/${parsed.data.run_id}/artifacts/${artifactId}`
+      ? effectiveRunId
+        ? `projects/${parsed.data.project_id}/runs/${effectiveRunId}/artifacts/${artifactId}`
         : `projects/${parsed.data.project_id}/artifacts/${artifactId}`
       : `do_blob:${artifactId}`;
 
@@ -664,7 +672,7 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
       artifactId,
       projectId: parsed.data.project_id,
       taskId: parsed.data.task_id,
-      runId: parsed.data.run_id ?? null,
+      runId: effectiveRunId,
       nodeId,
       kind: parsed.data.kind,
       title: parsed.data.title,
