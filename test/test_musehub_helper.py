@@ -115,7 +115,7 @@ class MusehubHelperStaleCheckpointTest(unittest.TestCase):
         def fake_http_json(method, url, **kwargs):
             calls.append((method, url))
             if method == "GET" and url.endswith("/v1/tasks/tsk_running_01"):
-                return 200, {"id": "tsk_running_01", "status": "running"}
+                return 200, {"id": "tsk_running_01", "status": "running", "assigned_node_id": "CTR-02", "fencing_token": 1}
             raise AssertionError(f"Unexpected call: {method} {url}")
 
         with patch.object(musehub_helper, "http_json", side_effect=fake_http_json):

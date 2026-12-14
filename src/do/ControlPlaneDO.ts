@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  QaResultSchema,
   addSecondsRfc3339,
   isActionableTaskEvent,
   nowRfc3339,
@@ -189,11 +190,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
     const needsTasksRebuild =
       (tasksMeta?.sql?.includes("CHECK (target_role IN") ?? false) ||
+      (tasksMeta?.sql?.includes("idempotency_key TEXT UNIQUE") ?? false) ||
       !(tasksMeta?.sql?.includes("'blocked'") ?? false) ||
       !(tasksMeta?.sql?.includes("'approved'") ?? false) ||
       !(tasksMeta?.sql?.includes("'superseded'") ?? false);
 
-    const needsEventsRebuild = !(eventsMeta?.sql?.includes("'qa_reviewed'") ?? false) || !(eventsMeta?.sql?.includes("'superseded'") ?? false);
+    const needsEventsRebuild =
+      !(eventsMeta?.sql?.includes("'qa_reviewed'") ?? false) ||
+      !(eventsMeta?.sql?.includes("'needs_review'") ?? false) ||
+      !(eventsMeta?.sql?.includes("'superseded'") ?? false);
 
     if (needsNodesRebuild || needsTasksRebuild || needsEventsRebuild) {
       this.ctx.storage.transactionSync(() => {
@@ -257,7 +262,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
               api_key_prefix TEXT NOT NULL,
               key_rotated_at TEXT,
               last_heartbeat_at TEXT,
+              last_claim_at TEXT,
               last_seen_at TEXT,
+              helper_version TEXT,
+              helper_sha256 TEXT,
               cooldown_until TEXT,
               created_at TEXT NOT NULL,
               updated_at TEXT NOT NULL
@@ -291,7 +299,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
               mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
               run_id TEXT,
               parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-              idempotency_key TEXT UNIQUE,
+              idempotency_key TEXT,
               protocol_version INTEGER NOT NULL DEFAULT 1,
               context_hash TEXT NOT NULL,
               allow_cache INTEGER NOT NULL DEFAULT 0,
@@ -352,7 +360,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
               task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
               node_id TEXT,
               operator_id TEXT,
-              event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled','superseded')),
+              event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','needs_review','cancelled','superseded')),
               detail_json TEXT NOT NULL DEFAULT '{}',
               created_at TEXT NOT NULL
             );
@@ -430,6 +438,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
       this.sql.exec(`UPDATE nodes SET elastic_only = 1 WHERE id = 'CTR-05';`);
     }
     if (!postNodesCols.includes("scale_state")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN scale_state TEXT NOT NULL DEFAULT 'active';`);
+    if (!postNodesCols.includes("last_claim_at")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN last_claim_at TEXT;`);
+    if (!postNodesCols.includes("helper_version")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN helper_version TEXT;`);
+    if (!postNodesCols.includes("helper_sha256")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN helper_sha256 TEXT;`);
 
     const postMissionsCols = this.sql.exec<{ name: string }>(`PRAGMA table_info(missions)`).toArray().map((c) => c.name);
     if (!postMissionsCols.includes("run_id")) this.sql.exec(`ALTER TABLE missions ADD COLUMN run_id TEXT;`);
@@ -439,7 +450,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
     if (!postTasksCols.includes("run_id")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN run_id TEXT;`);
     if (!artifactsCols.includes("run_id")) this.sql.exec(`ALTER TABLE artifacts ADD COLUMN run_id TEXT;`);
     if (!memCols.includes("run_id")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN run_id TEXT;`);
+    this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idem ON tasks(project_id, COALESCE(run_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL;`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_run_id ON tasks(run_id, status, created_at DESC);`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(project_id, run_id, created_at DESC);`);
     if (!postTasksCols.includes("required_skills_json")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN required_skills_json TEXT NOT NULL DEFAULT '[]';`);
     if (!postTasksCols.includes("execution_method")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN execution_method TEXT NOT NULL DEFAULT 'NATIVE';`);
     if (!postTasksCols.includes("fallback_method")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN fallback_method TEXT;`);
@@ -585,7 +598,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       this.sql.exec(
         `UPDATE tasks
          SET status = ?,
-             failover_eligible = CASE WHEN ? = 'queued' THEN 1 ELSE failover_eligible END,
+             failover_eligible = CASE WHEN ? = 'queued' AND target_role NOT IN ('qa', 'planner') THEN 1 ELSE failover_eligible END,
              assigned_node_id = NULL,
              lease_token_hash = NULL,
              lease_expires_at = NULL,
@@ -614,7 +627,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
       });
       if (!exhaustAttempts) {
         bumpWakeEpochSync(this.sql, row.target_role, nowIso);
-        bumpWakeEpochSync(this.sql, "failover", nowIso);
+        if (row.target_role !== "qa" && row.target_role !== "planner") {
+          bumpWakeEpochSync(this.sql, "failover", nowIso);
+        }
       }
       bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
     }
@@ -1369,7 +1384,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
 
       if (input.idempotency_key) {
-        const dup = this.sql.exec<{ id: string; status: string; context_hash: string }>(`SELECT id, status, context_hash FROM tasks WHERE idempotency_key = ? LIMIT 1`, input.idempotency_key).toArray()[0];
+        const dup = this.sql.exec<{ id: string; status: string; context_hash: string }>(
+          `SELECT id, status, context_hash FROM tasks WHERE project_id = ? AND COALESCE(run_id, '') = COALESCE(?, '') AND idempotency_key = ? LIMIT 1`,
+          input.project_id,
+          input.run_id ?? null,
+          input.idempotency_key
+        ).toArray()[0];
         if (dup) {
           return {
             status: 200,
@@ -1382,10 +1402,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const cached = this.sql
           .exec<{ id: string; result_hash: string | null; result_json: string | null }>(
             `SELECT id, result_hash, result_json FROM tasks
-             WHERE project_id = ? AND context_hash = ? AND status IN ('completed', 'approved')
+             WHERE project_id = ? AND COALESCE(run_id, '') = COALESCE(?, '') AND context_hash = ?
+               AND status = 'approved' AND qa_status = 'approved'
                AND cache_expires_at IS NOT NULL AND cache_expires_at > ?
              ORDER BY updated_at DESC LIMIT 1`,
             input.project_id,
+            input.run_id ?? null,
             contextHash,
             nowIso
           )
@@ -1405,7 +1427,30 @@ export class ControlPlaneDO extends DurableObject<Env> {
         }
       }
 
+      // Operator-only QA gate relaxation check
       const rawDeps = input.depends_on ?? [];
+      const ctxRelaxesQa = input.context?.require_qa_gate === false || input.context?.no_qa_gate === true;
+      const depRelaxesQa = rawDeps.some(
+        (d) => typeof d !== "string" && (d.condition === "completed" || d.require_qa_approval === false)
+      );
+      if ((ctxRelaxesQa || depRelaxesQa) && principal.kind !== "operator") {
+        return { status: 403, body: { error: "OPERATOR_ONLY_QA_GATE_RELAXATION" } };
+      }
+
+      if (input.parent_task_id) {
+        const parentTask = this.sql.exec<{ id: string; project_id: string; run_id: string | null; mission_id: string | null }>(
+          `SELECT id, project_id, run_id, mission_id FROM tasks WHERE id = ? LIMIT 1`,
+          input.parent_task_id
+        ).toArray()[0];
+        if (!parentTask) return { status: 404, body: { error: "PARENT_TASK_NOT_FOUND" } };
+        if (
+          parentTask.project_id !== input.project_id ||
+          (parentTask.run_id ?? null) !== (input.run_id ?? null) ||
+          (parentTask.mission_id ?? null) !== (input.mission_id ?? null)
+        ) {
+          return { status: 422, body: { error: "CROSS_RUN_DEPENDENCY_FORBIDDEN", parent_task_id: input.parent_task_id } };
+        }
+      }
       const depSpecsMap = new Map<string, { task_id: string; condition?: "completed" | "approved"; require_qa_approval?: boolean }>();
       for (const raw of rawDeps) {
         if (typeof raw === "string") {
@@ -1427,12 +1472,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       for (const spec of depSpecs) {
         const depId = spec.task_id;
-        const depTask = this.sql.exec<{ id: string; project_id: string; target_role: string; context_json: string; status: string; qa_status: string; quality_score: number | null }>(
-          `SELECT id, project_id, target_role, context_json, status, qa_status, quality_score FROM tasks WHERE id = ? LIMIT 1`,
+        const depTask = this.sql.exec<{ id: string; project_id: string; run_id: string | null; mission_id: string | null; target_role: string; context_json: string; status: string; qa_status: string; quality_score: number | null }>(
+          `SELECT id, project_id, run_id, mission_id, target_role, context_json, status, qa_status, quality_score FROM tasks WHERE id = ? LIMIT 1`,
           depId
         ).toArray()[0];
         if (!depTask) return { status: 404, body: { error: "DEPENDENCY_TASK_NOT_FOUND", depends_on_task_id: depId } };
-        if (depTask.project_id !== input.project_id) return { status: 400, body: { error: "CROSS_PROJECT_DEPENDENCY", depends_on_task_id: depId } };
+        if (
+          depTask.project_id !== input.project_id ||
+          (depTask.run_id ?? null) !== (input.run_id ?? null) ||
+          (depTask.mission_id ?? null) !== (input.mission_id ?? null)
+        ) {
+          return { status: 422, body: { error: "CROSS_RUN_DEPENDENCY_FORBIDDEN", depends_on_task_id: depId } };
+        }
         if (depTask.status === "cancelled" || depTask.status === "superseded") {
           return { status: 409, body: { error: "DEPENDENCY_TASK_TERMINAL", depends_on_task_id: depId, status: depTask.status } };
         }
@@ -1638,7 +1689,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const isElasticNode = node.elastic_only === 1 || node.id === cluster.elastic_node_id;
       if (isElasticNode && cluster.workload_mode === "LIGHT_ROUTINE" && cluster.elastic_scale_down === 1) {
-        this.sql.exec(`UPDATE nodes SET scale_state = 'scaled_down', last_heartbeat_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
+        this.sql.exec(`UPDATE nodes SET scale_state = 'scaled_down', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
         this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
         this.recomputeNextAlarmSync(hasMore);
         return {
@@ -1648,7 +1699,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         };
       }
 
-      this.sql.exec(`UPDATE nodes SET scale_state = 'active', last_heartbeat_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
+      this.sql.exec(`UPDATE nodes SET scale_state = 'active', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
 
       if (node.cooldown_until && parseRfc3339Ms(node.cooldown_until) > nowMs) {
         const retryAfter = Math.max(1, Math.ceil((parseRfc3339Ms(node.cooldown_until) - nowMs) / 1000));
@@ -1669,39 +1720,46 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 409, body: { code: "node_busy", retryable: true, active_task_id: active.id, lease_expires_at: active.lease_expires_at } };
       }
 
-      const candidates = this.sql
-        .exec<{
-          id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: NodeRole; objective: string;
-          context_json: string; acceptance_json: string; constraints_json: string; required_skills_json: string;
-          execution_method: string; fallback_method: string | null; fallback_config_json: string;
-          output_limit_words: number; token_budget: number; max_token_budget: number; is_pilot: number;
-          lease_duration_secs: number; max_runtime_secs: number; started_at: string | null; deadline_at: string | null; fencing_token: number;
-        }>(
-          `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_json,
-                  t.acceptance_json, t.constraints_json, t.required_skills_json,
-                  t.execution_method, t.fallback_method, t.fallback_config_json,
-                  t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
-                  t.lease_duration_secs, t.max_runtime_secs, t.started_at, t.deadline_at, t.fencing_token
-           FROM tasks t
-           JOIN project_nodes pn ON pn.project_id = t.project_id AND pn.node_id = ?
-           JOIN projects p ON p.id = t.project_id AND p.status = 'active'
-           WHERE t.status = 'queued'
-             AND t.available_at <= ?
-             AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1))
-             AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
-             AND NOT EXISTS (SELECT 1 FROM task_dependencies td WHERE td.task_id = t.id AND td.satisfied = 0)
-             AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))
-           ORDER BY t.priority DESC, t.created_at ASC
-           LIMIT 25`,
-          nodeId, nowIso, authRole, authRole
-        )
-        .toArray();
-
       const nodeSkills = new Set(safeJsonParse<string[]>(node.skills_json, []));
-      const candidate = candidates.find((row) => {
-        const reqSkills = safeJsonParse<string[]>(row.required_skills_json, []);
-        return reqSkills.length === 0 || reqSkills.every((s) => nodeSkills.has(s));
-      });
+      type ClaimCandidate = {
+        id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: NodeRole; objective: string;
+        context_json: string; acceptance_json: string; constraints_json: string; required_skills_json: string;
+        execution_method: string; fallback_method: string | null; fallback_config_json: string;
+        output_limit_words: number; token_budget: number; max_token_budget: number; is_pilot: number;
+        lease_duration_secs: number; max_runtime_secs: number; started_at: string | null; deadline_at: string | null; fencing_token: number;
+      };
+      let candidate: ClaimCandidate | undefined;
+      let offset = 0;
+      const pageSize = 50;
+      while (true) {
+        const batch = this.sql
+          .exec<ClaimCandidate>(
+            `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_json,
+                    t.acceptance_json, t.constraints_json, t.required_skills_json,
+                    t.execution_method, t.fallback_method, t.fallback_config_json,
+                    t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
+                    t.lease_duration_secs, t.max_runtime_secs, t.started_at, t.deadline_at, t.fencing_token
+             FROM tasks t
+             JOIN project_nodes pn ON pn.project_id = t.project_id AND pn.node_id = ?
+             JOIN projects p ON p.id = t.project_id AND p.status = 'active'
+             WHERE t.status = 'queued'
+               AND t.available_at <= ?
+               AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1 AND t.target_role NOT IN ('qa', 'planner')))
+               AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
+               AND NOT EXISTS (SELECT 1 FROM task_dependencies td WHERE td.task_id = t.id AND td.satisfied = 0)
+               AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))
+             ORDER BY t.priority DESC, t.created_at ASC, t.id ASC
+             LIMIT ? OFFSET ?`,
+            nodeId, nowIso, authRole, authRole, pageSize, offset
+          )
+          .toArray();
+        candidate = batch.find((row) => {
+          const reqSkills = safeJsonParse<string[]>(row.required_skills_json, []);
+          return reqSkills.length === 0 || reqSkills.every((sk) => nodeSkills.has(sk));
+        });
+        if (candidate || batch.length < pageSize) break;
+        offset += pageSize;
+      }
 
       if (!candidate) {
         this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
@@ -1786,6 +1844,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
       quota_state?: "ok" | "low" | "cooldown";
       skills?: string[];
       capabilities?: Record<string, any>;
+      helper_version?: string;
+      helper_sha256?: string;
     } = {}
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
@@ -1797,9 +1857,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
           id: string; role: string; label: string | null; status: string; protocol_version: number;
           skill_version: string; quota_state: string; skills_json: string; capabilities_json: string;
           elastic_only: number; scale_state: string; cooldown_until: string | null;
+          helper_version: string | null; helper_sha256: string | null;
         }>(
           `SELECT id, role, label, status, protocol_version, skill_version, quota_state,
-                  skills_json, capabilities_json, elastic_only, scale_state, cooldown_until
+                  skills_json, capabilities_json, elastic_only, scale_state, cooldown_until,
+                  helper_version, helper_sha256
            FROM nodes WHERE id = ? LIMIT 1`,
           nodeId
         )
@@ -1816,12 +1878,16 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const isElastic = node.elastic_only === 1 || node.id === cluster.elastic_node_id;
       const nextScaleState = isElastic && cluster.workload_mode === "LIGHT_ROUTINE" && cluster.elastic_scale_down === 1 ? "scaled_down" : "active";
 
+      const nextHelperVer = input.helper_version ?? node.helper_version ?? null;
+      const nextHelperSha = input.helper_sha256 ?? node.helper_sha256 ?? null;
       this.sql.exec(
         `UPDATE nodes
          SET last_heartbeat_at = ?, last_seen_at = ?, protocol_version = ?, skill_version = ?,
-             quota_state = ?, skills_json = ?, capabilities_json = ?, scale_state = ?, updated_at = ?
+             quota_state = ?, skills_json = ?, capabilities_json = ?, scale_state = ?,
+             helper_version = ?, helper_sha256 = ?, updated_at = ?
          WHERE id = ?`,
-        nowIso, nowIso, nextProto, nextSkill, nextQuota, JSON.stringify(nextSkills), JSON.stringify(nextCaps), nextScaleState, nowIso, nodeId
+        nowIso, nowIso, nextProto, nextSkill, nextQuota, JSON.stringify(nextSkills), JSON.stringify(nextCaps), nextScaleState,
+        nextHelperVer, nextHelperSha, nowIso, nodeId
       );
       this.bufferRoutineMetric(nodeId, "heartbeat", nowIso);
 
@@ -1840,6 +1906,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
           capabilities: nextCaps,
           elastic_only: Boolean(node.elastic_only),
           scale_state: nextScaleState,
+          helper_version: nextHelperVer,
+          helper_sha256: nextHelperSha,
           workload_mode: cluster.workload_mode,
         },
       };
@@ -1992,9 +2060,65 @@ export class ControlPlaneDO extends DurableObject<Env> {
     return unblockedTaskIds;
   }
 
+  private getProjectPolicyThresholdSync(projectId: string): number {
+    const proj = this.sql.exec<{ policy_json: string }>(`SELECT policy_json FROM projects WHERE id = ? LIMIT 1`, projectId).toArray()[0];
+    const policy = safeJsonParse<Record<string, unknown>>(proj?.policy_json, {});
+    const t = policy.min_quality_threshold;
+    return typeof t === "number" && Number.isFinite(t) && t >= 0 && t <= 100 ? t : 80.0;
+  }
+
+  private revokeDownstreamApprovalsSync(
+    upstreamTaskId: string,
+    nowIso: string,
+    actor: { nodeId?: string | null; operatorId?: string | null }
+  ): string[] {
+    const impacted = this.sql
+      .exec<{ task_id: string; status: string; target_role: string }>(
+        `SELECT DISTINCT td.task_id, t.status, t.target_role
+         FROM task_dependencies td
+         JOIN tasks t ON t.id = td.task_id
+         WHERE td.depends_on_task_id = ? AND td.required_status = 'approved'`,
+        upstreamTaskId
+      )
+      .toArray();
+
+    this.sql.exec(
+      `UPDATE task_dependencies SET satisfied = 0, satisfied_at = NULL
+       WHERE depends_on_task_id = ? AND required_status = 'approved'`,
+      upstreamTaskId
+    );
+
+    const revertedIds: string[] = [];
+    for (const row of impacted) {
+      if (row.status === "queued") {
+        this.sql.exec(`UPDATE tasks SET status = 'blocked', updated_at = ? WHERE id = ? AND status = 'queued'`, nowIso, row.task_id);
+        insertTaskEventSync(this.sql, {
+          taskId: row.task_id,
+          nodeId: actor.nodeId ?? null,
+          operatorId: actor.operatorId ?? null,
+          eventType: "needs_review",
+          detail: { reason: "upstream_approval_revoked", upstream_task_id: upstreamTaskId, reverted_to: "blocked" },
+          nowIso,
+        });
+        revertedIds.push(row.task_id);
+      } else if (row.status === "accepted" || row.status === "running") {
+        insertTaskEventSync(this.sql, {
+          taskId: row.task_id,
+          nodeId: actor.nodeId ?? null,
+          operatorId: actor.operatorId ?? null,
+          eventType: "needs_review",
+          detail: { reason: "upstream_approval_revoked", upstream_task_id: upstreamTaskId, current_status: row.status },
+          nowIso,
+        });
+      }
+    }
+    return revertedIds;
+  }
+
   async completeTask(
     taskId: string,
     nodeId: string,
+    authRole: NodeRole,
     fencingToken: number,
     leaseTokenHash: string,
     actualTokenUsed: number,
@@ -2008,6 +2132,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           id: string;
           project_id: string;
           mission_id: string | null;
+          run_id: string | null;
           target_role: string;
           status: string;
           assigned_node_id: string | null;
@@ -2017,7 +2142,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           token_budget: number;
           result_hash: string | null;
         }>(
-          `SELECT id, project_id, mission_id, target_role, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, token_budget, result_hash
+          `SELECT id, project_id, mission_id, run_id, target_role, status, assigned_node_id, fencing_token, lease_token_hash, reserved_tokens, token_budget, result_hash
            FROM tasks WHERE id = ? LIMIT 1`,
           taskId
         )
@@ -2025,9 +2150,14 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
 
-      // Check idempotency BEFORE expiry check
+      // Separation of duties: QA task can only be completed by a QA node
+      if (task.target_role === "qa" && authRole !== "qa") {
+        return { status: 403, body: { error: "QA_ROLE_REQUIRED" } };
+      }
+
+      // Check idempotency BEFORE expiry check (covers both 'completed' and 'approved')
       if (
-        task.status === "completed" &&
+        (task.status === "completed" || task.status === "approved") &&
         task.assigned_node_id === nodeId &&
         task.fencing_token === fencingToken &&
         task.lease_token_hash === leaseTokenHash
@@ -2035,7 +2165,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         if (task.result_hash === resultHash) {
           return {
             status: 200,
-            body: { task_id: taskId, status: "completed", result_hash: resultHash, idempotent_replay: true },
+            body: { task_id: taskId, status: task.status, result_hash: resultHash, idempotent_replay: true },
           };
         }
         return { status: 409, body: { code: "result_conflict", error: "RESULT_CONFLICT" } };
@@ -2050,6 +2180,74 @@ export class ControlPlaneDO extends DurableObject<Env> {
       ) {
         this.recomputeNextAlarmSync(hasMore);
         return { status: 409, body: { error: "STALE_FENCING_OR_LEASE" } };
+      }
+
+      // Pre-validate QA payload & write-back targets BEFORE mutating SQLite
+      let parsedQa: {
+        decision: "APPROVED" | "REJECTED" | "REVISION_REQUESTED";
+        quality_score: number;
+        min_quality_threshold?: number;
+        reviewed_task_id?: string;
+        target_task_id?: string;
+        rubric?: Record<string, unknown>;
+        notes?: string;
+        summary?: string;
+        sample_artifact_id?: string | null;
+      } | null = null;
+      let validatedQaTargets: Array<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null }> = [];
+      let effectiveQaThreshold = 80.0;
+
+      if (task.target_role === "qa") {
+        const resObj = safeJsonParse<Record<string, any>>(resultJson, {});
+        const qaParse = QaResultSchema.safeParse(resObj);
+        if (!qaParse.success) {
+          const issues = qaParse.error.issues;
+          const hasScoreIssue = issues.some((iss) => iss.path.includes("quality_score"));
+          const hasDecisionIssue = issues.some((iss) => iss.path.includes("decision"));
+          if (hasDecisionIssue) {
+            return { status: 422, body: { error: "QA_DECISION_REQUIRED", details: qaParse.error.flatten() } };
+          }
+          if (hasScoreIssue) {
+            return { status: 422, body: { error: "INVALID_QUALITY_SCORE", details: qaParse.error.flatten() } };
+          }
+          return { status: 422, body: { error: "QA_RESULT_INVALID", details: qaParse.error.flatten() } };
+        }
+        parsedQa = qaParse.data;
+        const policyThreshold = this.getProjectPolicyThresholdSync(task.project_id);
+        effectiveQaThreshold = Math.max(policyThreshold, parsedQa.min_quality_threshold ?? policyThreshold);
+
+        const explicitTarget = parsedQa.reviewed_task_id ?? parsedQa.target_task_id ?? null;
+        const depIds = this.sql
+          .exec<{ depends_on_task_id: string }>(`SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?`, taskId)
+          .toArray()
+          .map((r) => r.depends_on_task_id);
+
+        if (explicitTarget && !depIds.includes(explicitTarget)) {
+          return { status: 422, body: { error: "QA_TARGET_NOT_A_DEPENDENCY", target_task_id: explicitTarget } };
+        }
+
+        const targetIds = explicitTarget ? [explicitTarget] : depIds;
+        for (const targetId of targetIds) {
+          const upTask = this.sql
+            .exec<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null }>(
+              `SELECT id, project_id, mission_id, run_id, target_role, status, assigned_node_id FROM tasks WHERE id = ? LIMIT 1`,
+              targetId
+            )
+            .toArray()[0];
+          if (!upTask) {
+            return { status: 404, body: { error: "QA_TARGET_NOT_FOUND", target_task_id: targetId } };
+          }
+          if (upTask.project_id !== task.project_id || (upTask.run_id ?? null) !== (task.run_id ?? null)) {
+            return { status: 422, body: { error: "QA_TARGET_SCOPE_MISMATCH", target_task_id: targetId } };
+          }
+          if (upTask.status !== "completed" && upTask.status !== "approved") {
+            return { status: 409, body: { error: "QA_TARGET_NOT_REVIEWABLE", target_task_id: targetId, status: upTask.status } };
+          }
+          if (upTask.assigned_node_id === nodeId) {
+            return { status: 403, body: { error: "SELF_REVIEW_FORBIDDEN", target_task_id: targetId } };
+          }
+          validatedQaTargets.push(upTask);
+        }
       }
 
       const upd = this.sql.exec(
@@ -2110,67 +2308,52 @@ export class ControlPlaneDO extends DurableObject<Env> {
       let finalTaskStatus = "completed";
       const qaWrittenBackTasks: string[] = [];
 
-      if (task.target_role === "qa") {
-        const resObj = safeJsonParse<Record<string, any>>(resultJson, {});
-        const rawDecision = String(resObj.decision ?? resObj.qa_decision ?? resObj.verdict ?? "").toUpperCase();
-        const rawScore = resObj.quality_score ?? resObj.score;
-        const parsedScore = typeof rawScore === "number" ? rawScore : (typeof rawScore === "string" && rawScore.trim() !== "" && Number.isFinite(Number(rawScore)) ? Number(rawScore) : null);
-        const minThreshold = typeof resObj.min_quality_threshold === "number" ? resObj.min_quality_threshold : 80.0;
+      if (task.target_role === "qa" && parsedQa) {
+        const rawDecision = parsedQa.decision;
+        const parsedScore = parsedQa.quality_score;
+        const isApproved = rawDecision === "APPROVED" && parsedScore >= effectiveQaThreshold;
+        const qaStatusVal = isApproved ? "approved" : (rawDecision === "REVISION_REQUESTED" ? "revision_requested" : "rejected");
 
-        if (rawDecision === "APPROVED" || rawDecision === "REJECTED" || rawDecision === "REVISION_REQUESTED") {
-          const explicitTarget = typeof resObj.reviewed_task_id === "string" ? resObj.reviewed_task_id : (typeof resObj.target_task_id === "string" ? resObj.target_task_id : null);
-          const upstreamTargets = explicitTarget
-            ? [explicitTarget]
-            : this.sql.exec<{ depends_on_task_id: string }>(`SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?`, taskId).toArray().map((r) => r.depends_on_task_id);
+        if (isApproved) {
+          finalTaskStatus = "approved";
+          this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, taskId);
+        } else {
+          this.sql.exec(`UPDATE tasks SET qa_status = ?, quality_score = ?, updated_at = ? WHERE id = ?`, qaStatusVal, parsedScore, nowIso, taskId);
+        }
 
-          const isApproved = rawDecision === "APPROVED" && parsedScore !== null && parsedScore >= minThreshold;
-          const qaStatusVal = isApproved ? "approved" : (rawDecision === "REVISION_REQUESTED" ? "revision_requested" : "rejected");
+        for (const upTask of validatedQaTargets) {
+          const reviewId = uid("qar");
+          this.sql.exec(
+            `INSERT INTO task_qa_reviews (id, project_id, mission_id, task_id, reviewer_node_id, decision, quality_score, rubric_json, notes, sample_artifact_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            reviewId, upTask.project_id, upTask.mission_id, upTask.id, nodeId, rawDecision,
+            parsedScore, JSON.stringify(parsedQa.rubric ?? {}), String(parsedQa.notes ?? parsedQa.summary ?? ""), parsedQa.sample_artifact_id ?? null, nowIso
+          );
 
           if (isApproved) {
-            finalTaskStatus = "approved";
-            this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, taskId);
-          } else {
-            this.sql.exec(`UPDATE tasks SET qa_status = ?, quality_score = ?, updated_at = ? WHERE id = ?`, qaStatusVal, parsedScore, nowIso, taskId);
-          }
-
-          for (const targetId of upstreamTargets) {
-            const upTask = this.sql.exec<{ id: string; project_id: string; mission_id: string | null; target_role: string; status: string }>(
-              `SELECT id, project_id, mission_id, target_role, status FROM tasks WHERE id = ? LIMIT 1`,
-              targetId
-            ).toArray()[0];
-            if (!upTask) continue;
-
-            const reviewId = uid("qar");
+            this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
+            unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(upTask.id, nowIso, { nodeId }, true));
+          } else if (rawDecision === "REVISION_REQUESTED") {
             this.sql.exec(
-              `INSERT INTO task_qa_reviews (id, project_id, mission_id, task_id, reviewer_node_id, decision, quality_score, rubric_json, notes, sample_artifact_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              reviewId, upTask.project_id, upTask.mission_id, upTask.id, nodeId, rawDecision,
-              parsedScore ?? 0, JSON.stringify(resObj.rubric ?? {}), String(resObj.notes ?? resObj.summary ?? ""), resObj.sample_artifact_id ?? null, nowIso
+              `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
+              parsedScore, nowIso, nowIso, upTask.id
             );
-
-            if (isApproved) {
-              this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
-              unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(upTask.id, nowIso, { nodeId }, true));
-            } else if (rawDecision === "REVISION_REQUESTED") {
-              this.sql.exec(
-                `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
-                parsedScore, nowIso, nowIso, upTask.id
-              );
-              bumpWakeEpochSync(this.sql, upTask.target_role, nowIso);
-            } else {
-              this.sql.exec(`UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
-            }
-
-            insertTaskEventSync(this.sql, {
-              taskId: upTask.id, nodeId, eventType: "qa_reviewed",
-              detail: { review_id: reviewId, qa_task_id: taskId, decision: rawDecision, quality_score: parsedScore, write_back: true }, nowIso,
-            });
-            qaWrittenBackTasks.push(upTask.id);
+            this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
+            bumpWakeEpochSync(this.sql, upTask.target_role, nowIso);
+          } else {
+            this.sql.exec(`UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
+            this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
           }
 
-          if (isApproved) {
-            unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(taskId, nowIso, { nodeId }, true));
-          }
+          insertTaskEventSync(this.sql, {
+            taskId: upTask.id, nodeId, eventType: "qa_reviewed",
+            detail: { review_id: reviewId, qa_task_id: taskId, decision: rawDecision, quality_score: parsedScore, write_back: true }, nowIso,
+          });
+          qaWrittenBackTasks.push(upTask.id);
+        }
+
+        if (isApproved) {
+          unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(taskId, nowIso, { nodeId }, true));
         }
       } else {
         // Producer task completed -> immediately unblock any downstream QA Gate tasks!
@@ -2244,7 +2427,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       this.sql.exec(
         `UPDATE tasks
          SET status = ?,
-             failover_eligible = CASE WHEN ? = 'queued' THEN 1 ELSE failover_eligible END,
+             failover_eligible = CASE WHEN ? = 'queued' AND target_role NOT IN ('qa', 'planner') THEN 1 ELSE failover_eligible END,
              assigned_node_id = NULL,
              lease_token_hash = NULL,
              lease_expires_at = NULL,
@@ -2292,11 +2475,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
         nowIso,
       });
       if (exhausted) {
-        insertTaskEventSync(this.sql, { taskId, nodeId, eventType: "dead_letter", detail: { reason }, nowIso });
+        insertTaskEventSync(this.sql, { taskId, nodeId, eventType: "dead_letter", detail: { reason: redactSecrets(reason).slice(0, 400) }, nowIso });
       } else {
         insertTaskEventSync(this.sql, { taskId, nodeId, eventType: "failover", detail: { target_role: task.target_role }, nowIso });
         bumpWakeEpochSync(this.sql, task.target_role, nowIso);
-        bumpWakeEpochSync(this.sql, "failover", nowIso);
+        if (task.target_role !== "qa" && task.target_role !== "planner") {
+          bumpWakeEpochSync(this.sql, "failover", nowIso);
+        }
       }
       bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
       this.recomputeNextAlarmSync(hasMore);
@@ -2325,21 +2510,28 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const hasMore = this.reconcileOverdueItemsSync();
       const nowIso = nowRfc3339();
       const task = this.sql
-        .exec<{ id: string; project_id: string; mission_id: string | null; status: string; target_role: string }>(
-          `SELECT id, project_id, mission_id, status, target_role FROM tasks WHERE id = ? LIMIT 1`,
+        .exec<{ id: string; project_id: string; mission_id: string | null; status: string; target_role: string; assigned_node_id: string | null }>(
+          `SELECT id, project_id, mission_id, status, target_role, assigned_node_id FROM tasks WHERE id = ? LIMIT 1`,
           taskId
         )
         .toArray()[0];
 
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (principal.kind === "node") {
+        const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`, task.project_id, principal.nodeId).toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        if (task.assigned_node_id === principal.nodeId) return { status: 403, body: { error: "SELF_REVIEW_FORBIDDEN" } };
+      }
       if (task.status !== "completed" && task.status !== "approved") {
         return { status: 409, body: { error: "TASK_NOT_REVIEWABLE", status: task.status } };
       }
 
-      if (input.decision === "APPROVED" && input.quality_score < input.min_quality_threshold) {
+      const policyThreshold = this.getProjectPolicyThresholdSync(task.project_id);
+      const effectiveThreshold = Math.max(policyThreshold, input.min_quality_threshold ?? policyThreshold);
+      if (input.decision === "APPROVED" && input.quality_score < effectiveThreshold) {
         return {
           status: 422,
-          body: { error: "QUALITY_SCORE_BELOW_THRESHOLD", quality_score: input.quality_score, min_quality_threshold: input.min_quality_threshold },
+          body: { error: "QUALITY_SCORE_BELOW_THRESHOLD", quality_score: input.quality_score, min_quality_threshold: effectiveThreshold },
         };
       }
 
@@ -2374,11 +2566,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
           `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
           input.quality_score, nowIso, nowIso, taskId
         );
+        this.revokeDownstreamApprovalsSync(taskId, nowIso, { nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null });
         bumpWakeEpochSync(this.sql, task.target_role, nowIso);
       } else {
         nextStatus = "failed";
         nextQaStatus = "rejected";
         this.sql.exec(`UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, updated_at = ? WHERE id = ?`, input.quality_score, nowIso, taskId);
+        this.revokeDownstreamApprovalsSync(taskId, nowIso, { nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null });
       }
 
       insertTaskEventSync(this.sql, {
@@ -2413,6 +2607,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
       ).toArray()[0];
 
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (principal.kind === "node") {
+        const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`, task.project_id, principal.nodeId).toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       if (task.status === "cancelled" || task.status === "superseded") {
         return { status: 200, body: { task_id: taskId, status: task.status, idempotent_replay: true } };
       }
@@ -2530,7 +2728,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
     projectId: string,
     taskId: string,
     sizeBytes: number,
-    maxProjectBytes = 50 * 1024 * 1024
+    maxProjectBytes = 50 * 1024 * 1024,
+    inputRunId: string | null = null,
+    leaseTokenHash: string | null = null
   ): Promise<{ ok: boolean; status?: number; error?: string; runId?: string | null }> {
     return this.ctx.storage.transactionSync(() => {
       const proj = this.sql
@@ -2549,9 +2749,26 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
 
       const t = this.sql
-        .exec<{ id: string; run_id: string | null }>(`SELECT id, run_id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, taskId, projectId)
+        .exec<{ id: string; run_id: string | null; status: string; assigned_node_id: string | null; lease_token_hash: string | null }>(
+          `SELECT id, run_id, status, assigned_node_id, lease_token_hash FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`,
+          taskId,
+          projectId
+        )
         .toArray()[0];
       if (!t) return { ok: false, status: 404, error: "TASK_NOT_FOUND" };
+
+      if (t.run_id && inputRunId && inputRunId !== t.run_id) {
+        return { ok: false, status: 400, error: "RUN_ID_MISMATCH" };
+      }
+
+      if (principal.kind === "node") {
+        if ((t.status !== "accepted" && t.status !== "running") || t.assigned_node_id !== principal.nodeId) {
+          return { ok: false, status: 409, error: "ARTIFACT_UPLOAD_REQUIRES_ACTIVE_LEASE" };
+        }
+        if (leaseTokenHash && t.lease_token_hash && leaseTokenHash !== t.lease_token_hash) {
+          return { ok: false, status: 409, error: "STALE_FENCING_OR_LEASE" };
+        }
+      }
 
       if (proj.artifact_bytes_used + sizeBytes > maxProjectBytes) {
         return { ok: false, status: 413, error: "PROJECT_ARTIFACT_QUOTA_EXCEEDED" };
@@ -2582,7 +2799,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const nowIso = nowRfc3339();
       try {
         const taskRow = this.sql.exec<{ run_id: string | null }>(`SELECT run_id FROM tasks WHERE id = ? LIMIT 1`, params.taskId).toArray()[0];
-        const effectiveRunId = params.runId ?? taskRow?.run_id ?? null;
+        const effectiveRunId = taskRow?.run_id ?? params.runId ?? null;
         this.sql.exec(
           `INSERT INTO artifacts (
              id, project_id, task_id, run_id, node_id, kind, title, version, mime_type,
@@ -2772,7 +2989,21 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
   async getTaskById(taskId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
-      const t = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM tasks WHERE id = ? LIMIT 1`, taskId).toArray()[0];
+      const t = this.sql
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT id, project_id, mission_id, run_id, parent_task_id, idempotency_key, protocol_version,
+                  context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
+                  assigned_node_id, status, side_effect_risk, priority, objective, context_json,
+                  acceptance_json, constraints_json, required_skills_json, execution_method,
+                  fallback_method, fallback_config_json, output_limit_words, token_budget,
+                  max_token_budget, reserved_tokens, token_used, is_pilot, qa_status,
+                  quality_score, lease_duration_secs, max_runtime_secs, started_at,
+                  attempt_count, max_attempts, fencing_token, lease_expires_at,
+                  result_hash, result_json, available_at, deadline_at, created_at, updated_at
+           FROM tasks WHERE id = ? LIMIT 1`,
+          taskId
+        )
+        .toArray()[0];
       if (!t) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
       if (principal.kind === "node") {
         const mem = this.sql
@@ -2785,6 +3016,14 @@ export class ControlPlaneDO extends DurableObject<Env> {
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
       const depMeta = this.getTaskDependenciesMetaSync(taskId, String(t.status ?? ""));
+      const isRestrictedWorker =
+        principal.kind === "node" &&
+        principal.role !== "planner" &&
+        t.assigned_node_id !== principal.nodeId;
+      if (isRestrictedWorker) {
+        const { idempotency_key: _ik, result_hash: _rh, result_json: _rj, ...safeFields } = t;
+        return { status: 200, body: { ...safeFields, ...depMeta } };
+      }
       return { status: 200, body: { ...t, ...depMeta } };
     });
   }
@@ -2869,6 +3108,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
   }
 
   async listTasks(
+    principal: AuthPrincipal,
     cursor?: string | null,
     limit = 20,
     projectId?: string | null,
@@ -2878,11 +3118,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
     includeTerminal = false
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
+      if (principal.kind === "node" && projectId) {
+        const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`, projectId, principal.nodeId).toArray()[0];
+        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       const safeLimit = Math.min(Math.max(1, limit), 100);
       const cur = decodeCursor(cursor);
       const conditions: string[] = [];
       const args: unknown[] = [];
 
+      if (principal.kind === "node") {
+        conditions.push("EXISTS (SELECT 1 FROM project_nodes pn WHERE pn.project_id = tasks.project_id AND pn.node_id = ?)");
+        args.push(principal.nodeId);
+      }
       if (projectId) {
         conditions.push("project_id = ?");
         args.push(projectId);
@@ -2939,7 +3187,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async batchTaskStatus(input: { task_ids: string[]; run_id?: string; include_artifacts?: boolean }): Promise<DoHttpResult> {
+  async batchTaskStatus(principal: AuthPrincipal, input: { task_ids: string[]; run_id?: string; include_artifacts?: boolean }): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const uniqueIds = Array.from(new Set(input.task_ids)).slice(0, 50);
       if (uniqueIds.length === 0) return { status: 200, body: { items: [], summary: { total: 0, by_status: {} } } };
@@ -2950,6 +3198,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
         runClause = " AND run_id = ?";
         args.push(input.run_id);
       }
+      let scopeClause = "";
+      if (principal.kind === "node") {
+        scopeClause = " AND EXISTS (SELECT 1 FROM project_nodes pn WHERE pn.project_id = tasks.project_id AND pn.node_id = ?)";
+        args.push(principal.nodeId);
+      }
       const rows = this.sql
         .exec<{
           id: string; project_id: string; mission_id: string | null; run_id: string | null;
@@ -2957,7 +3210,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           quality_score: number | null; fencing_token: number; token_used: number; updated_at: string;
         }>(
           `SELECT id, project_id, mission_id, run_id, target_role, assigned_node_id, status, qa_status, quality_score, fencing_token, token_used, updated_at
-           FROM tasks WHERE id IN (${placeholders})${runClause}`,
+           FROM tasks WHERE id IN (${placeholders})${runClause}${scopeClause}`,
           ...args
         )
         .toArray();
@@ -3058,15 +3311,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
           label: string | null;
           status: string;
           quota_state: string;
-          skills_json: string;
           elastic_only: number;
           scale_state: string;
           last_heartbeat_at: string | null;
+          last_claim_at: string | null;
           last_seen_at: string | null;
           cooldown_until: string | null;
+          helper_version: string | null;
+          helper_sha256: string | null;
         }>(
-          `SELECT id, role, label, status, quota_state, skills_json, elastic_only,
-                  scale_state, last_heartbeat_at, last_seen_at, cooldown_until
+          `SELECT id, role, label, status, quota_state, elastic_only,
+                  scale_state, last_heartbeat_at, last_claim_at, last_seen_at, cooldown_until,
+                  helper_version, helper_sha256
            FROM nodes ORDER BY id ASC`
         )
         .toArray();
@@ -3085,18 +3341,27 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const items = rawNodes.map((n) => {
         const effectiveHb = n.last_heartbeat_at ?? n.last_seen_at;
+        const liveness = computeNodeLiveness(effectiveHb, nowMs, cluster.heartbeat_ttl_secs, cluster.stale_ttl_secs);
+        const claimMs = n.last_claim_at ? parseRfc3339Ms(n.last_claim_at) : NaN;
+        const claimReady =
+          liveness === "online" &&
+          Number.isFinite(claimMs) &&
+          (nowMs - claimMs) / 1000 <= cluster.stale_ttl_secs;
         return {
           node_id: n.id,
           role: n.role,
           label: n.label,
           status: normalizeAdminStatus(n.status, n.cooldown_until, nowIso),
-          liveness: computeNodeLiveness(effectiveHb, nowMs, cluster.heartbeat_ttl_secs, cluster.stale_ttl_secs),
+          liveness,
           mode: n.scale_state,
           scale_state: n.scale_state,
           quota_state: n.quota_state,
           elastic_only: Boolean(n.elastic_only),
           last_heartbeat_at: effectiveHb,
-          skills: safeJsonParse<string[]>(n.skills_json, []),
+          last_claim_at: n.last_claim_at,
+          claim_ready: claimReady,
+          helper_version: n.helper_version,
+          helper_sha256: n.helper_sha256,
           active_task_id: activeByNode.get(n.id) ?? null,
         };
       });
@@ -3150,27 +3415,48 @@ export class ControlPlaneDO extends DurableObject<Env> {
         .exec<{
           id: string; role: string; label: string | null; status: string; protocol_version: number;
           skill_version: string; quota_state: string; skills_json: string; capabilities_json: string;
-          elastic_only: number; scale_state: string; last_heartbeat_at: string | null; last_seen_at: string | null; cooldown_until: string | null;
+          elastic_only: number; scale_state: string; last_heartbeat_at: string | null; last_claim_at: string | null;
+          last_seen_at: string | null; cooldown_until: string | null; helper_version: string | null; helper_sha256: string | null;
         }>(
           `SELECT id, role, label, status, protocol_version, skill_version, quota_state,
                   skills_json, capabilities_json, elastic_only, scale_state,
-                  last_heartbeat_at, last_seen_at, cooldown_until
+                  last_heartbeat_at, last_claim_at, last_seen_at, cooldown_until,
+                  helper_version, helper_sha256
            FROM nodes ORDER BY id ASC`
         )
         .toArray();
       const nodes = rawNodes.map((n) => {
         const effectiveHb = n.last_heartbeat_at ?? n.last_seen_at;
+        const liveness = computeNodeLiveness(effectiveHb, nowMs, cluster.heartbeat_ttl_secs, cluster.stale_ttl_secs);
+        const claimMs = n.last_claim_at ? parseRfc3339Ms(n.last_claim_at) : NaN;
+        const claimReady =
+          liveness === "online" &&
+          Number.isFinite(claimMs) &&
+          (nowMs - claimMs) / 1000 <= cluster.stale_ttl_secs;
         return {
           id: n.id, role: n.role, label: n.label,
           status: normalizeAdminStatus(n.status, n.cooldown_until, nowIso),
-          liveness: computeNodeLiveness(effectiveHb, nowMs, cluster.heartbeat_ttl_secs, cluster.stale_ttl_secs),
+          liveness,
           protocol_version: n.protocol_version, skill_version: n.skill_version, quota_state: n.quota_state,
           skills: safeJsonParse<string[]>(n.skills_json, []),
           capabilities: safeJsonParse<Record<string, any>>(n.capabilities_json, {}),
           elastic_only: Boolean(n.elastic_only), scale_state: n.scale_state,
-          last_heartbeat_at: effectiveHb, last_seen_at: n.last_seen_at, cooldown_until: n.cooldown_until,
+          last_heartbeat_at: effectiveHb, last_claim_at: n.last_claim_at, claim_ready: claimReady,
+          helper_version: n.helper_version, helper_sha256: n.helper_sha256,
+          last_seen_at: n.last_seen_at, cooldown_until: n.cooldown_until,
         };
       });
+
+      const oldestQueuedRow = this.sql
+        .exec<{ oldest_at: string | null }>(`SELECT MIN(created_at) AS oldest_at FROM tasks WHERE status = 'queued'`)
+        .toArray()[0];
+      const oldestQueuedAgeSecs = oldestQueuedRow?.oldest_at
+        ? Math.max(0, Math.floor((nowMs - parseRfc3339Ms(oldestQueuedRow.oldest_at)) / 1000))
+        : 0;
+      const stallCutoffIso = addSecondsRfc3339(nowIso, -cluster.stale_ttl_secs);
+      const stalledQueuedCount = this.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'queued' AND created_at <= ?`, stallCutoffIso)
+        .one().cnt;
 
       const pendingProposalsCount = this.sql.exec<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM optimization_proposals WHERE qa_verification_status = 'VERIFIED_NO_REGRESSION' AND operator_status = 'pending'`
@@ -3191,6 +3477,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
             heavy_queue_threshold: cluster.heavy_queue_threshold,
             updated_at: cluster.updated_at,
           },
+          oldest_queued_age_secs: oldestQueuedAgeSecs,
+          stalled_queued_count: stalledQueuedCount,
           missions_count: missionsCount,
           pending_proposals_count: pendingProposalsCount,
           pending_approvals_count: pendingCount,
@@ -3230,7 +3518,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         data[tbl] = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM ${tbl}`).toArray();
       }
       return {
-        version: "5.5.5",
+        version: "5.6.0-hardening",
         exported_at: nowIso,
         tables: data,
       };
@@ -3287,7 +3575,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
   async initArtifactUploadUrl(
     principal: AuthPrincipal,
-    input: { project_id: string; task_id?: string | null; mission_id?: string | null; run_id?: string | null; target_type: "artifact" | "input"; kind: string; title: string; version: number; mime_type: string; size_bytes?: number; summary: string; expires_at?: string }
+    input: { project_id: string; task_id?: string | null; mission_id?: string | null; run_id?: string | null; target_type: "artifact" | "input"; kind: string; title: string; version: number; mime_type: string; size_bytes?: number; summary: string; expires_at?: string },
+    leaseTokenHash: string | null = null
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
@@ -3316,10 +3605,24 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
 
       if (!input.task_id) return { status: 400, body: { error: "TASK_ID_REQUIRED_FOR_ARTIFACT" } };
-      const task = this.sql.exec<{ id: string; run_id: string | null }>(`SELECT id, run_id FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`, input.task_id, input.project_id).toArray()[0];
+      const task = this.sql.exec<{ id: string; run_id: string | null; status: string; assigned_node_id: string | null; lease_token_hash: string | null }>(
+        `SELECT id, run_id, status, assigned_node_id, lease_token_hash FROM tasks WHERE id = ? AND project_id = ? LIMIT 1`,
+        input.task_id, input.project_id
+      ).toArray()[0];
       if (!task) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (task.run_id && input.run_id && input.run_id !== task.run_id) {
+        return { status: 400, body: { error: "RUN_ID_MISMATCH" } };
+      }
+      if (principal.kind === "node") {
+        if ((task.status !== "accepted" && task.status !== "running") || task.assigned_node_id !== principal.nodeId) {
+          return { status: 409, body: { error: "ARTIFACT_UPLOAD_REQUIRES_ACTIVE_LEASE" } };
+        }
+        if (leaseTokenHash && task.lease_token_hash && leaseTokenHash !== task.lease_token_hash) {
+          return { status: 409, body: { error: "STALE_FENCING_OR_LEASE" } };
+        }
+      }
 
-      const effectiveRunId = input.run_id ?? task.run_id ?? null;
+      const effectiveRunId = task.run_id ?? input.run_id ?? null;
       const artifactId = uid("art");
       const storageKey = effectiveRunId ? `projects/${input.project_id}/runs/${effectiveRunId}/artifacts/${artifactId}` : `projects/${input.project_id}/artifacts/${artifactId}`;
       const backend: "r2" | "do_blob" = this.env.ARTIFACT_STORAGE_MODE === "r2" && this.env.ARTIFACTS_R2 ? "r2" : "do_blob";
@@ -3786,6 +4089,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
       let targetProjectId = row.project_id;
 
       if (targetScope === "shared_skill") {
+        if (principal.kind !== "operator") {
+          return { status: 403, body: { error: "OPERATOR_ONLY_SHARED_SKILL" } };
+        }
         const projNames = this.sql
           .exec<{ name: string }>(`SELECT name FROM projects`)
           .toArray()
@@ -4083,18 +4389,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
     if (authErr) return authErr;
 
-    const topWorkstream = input.workstream?.trim() || undefined;
+    const filterWorkstream = input.workstream?.trim() || undefined;
     const filterRunId = input.filters?.run_id?.trim() || undefined;
-    if (topWorkstream && filterRunId && topWorkstream !== filterRunId) {
-      return {
-        status: 400,
-        body: {
-          error: "CONFLICTING_RUN_ISOLATION",
-          message: "Top-level workstream conflicts with filters.run_id",
-        },
-      };
-    }
-    const effectiveRunId = filterRunId ?? topWorkstream;
 
     const vecScores = new Map<string, number>();
     const searchMode = this.env.MEMORY_SEARCH_MODE ?? "fts5";
@@ -4143,7 +4439,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const filterClauses: string[] = [];
       const filterArgs: any[] = [];
-      if (effectiveRunId) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(effectiveRunId); }
+      if (filterRunId) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(filterRunId); }
+      if (filterWorkstream) { filterClauses.push(`AND (workstream = ? OR scope = 'shared_skill')`); filterArgs.push(filterWorkstream); }
       if (input.filters?.mission_type) { filterClauses.push(`AND mission_type = ?`); filterArgs.push(input.filters.mission_type); }
       if (input.filters?.tool_used) { filterClauses.push(`AND tool_used = ?`); filterArgs.push(input.filters.tool_used); }
       if (input.filters?.sop_locked !== undefined) { filterClauses.push(`AND sop_locked = ?`); filterArgs.push(input.filters.sop_locked ? 1 : 0); }

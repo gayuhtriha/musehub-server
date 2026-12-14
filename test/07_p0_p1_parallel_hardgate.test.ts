@@ -386,7 +386,7 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     for (const runId of runs) {
       const s0Res = await api("/v1/tasks", {
         method: "POST",
-        key: env.plannerKey,
+        key: env.operatorKey,
         body: {
           project_id: env.projectId,
           run_id: runId,
@@ -615,7 +615,8 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     expect(ctr02.role).toBe("research");
     expect(ctr02.liveness).toBe("online");
     expect(ctr02.mode).toBeDefined();
-    expect(ctr02.skills).toEqual(["agent_reach"]);
+    expect(ctr02.skills).toBeUndefined();
+    expect(ctr02.capabilities).toBeUndefined();
     expect(ctr02.active_task_id).toBeNull();
     expect(ctr02.api_key_hash).toBeUndefined();
     expect(ctr02.api_key).toBeUndefined();
@@ -625,7 +626,7 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     expect(opRes.status).toBe(200);
   });
 
-  it("Test 57 (Post-Rerun03): POST /v1/memory/search enforces top-level workstream as run_id isolation and rejects conflicting workstream vs filters.run_id", async () => {
+  it("Test 57 (Sprint 1A): POST /v1/memory/search separates workstream from filters.run_id and allows both together", async () => {
     const env = await seedMvp();
     const memA = await api("/v1/memory/propose", {
       method: "POST",
@@ -633,12 +634,12 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
       body: {
         project_id: env.projectId,
         run_id: "pilot-adaptive-01",
-        workstream: "pilot-adaptive-01",
+        workstream: "infographic",
         scope: "project",
         memory_type: "decision",
-        title: "Temuan Lama Pilot 01",
-        summary_compact: "Data lama khusus pilot-adaptive-01",
-        content: "Data lama khusus pilot-adaptive-01 yang tidak boleh bocor ke run lain.",
+        title: "Temuan Infografik Pilot 01",
+        summary_compact: "Data khusus infografik pilot-adaptive-01",
+        content: "Data khusus infografik pilot-adaptive-01.",
         confidence: 0.9,
       },
     });
@@ -651,48 +652,32 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     });
     expect(promA.status).toBe(200);
 
-    // Searching with top-level workstream="rerun-03" must isolate out pilot-adaptive-01
-    const sOther = await api("/v1/memory/search", {
+    // Searching with workstream="infographic" finds it
+    const sWs = await api("/v1/memory/search", {
       method: "POST",
       key: env.researchKey,
-      body: {
-        project_id: env.projectId,
-        query: "pilot-adaptive-01",
-        workstream: "rerun-03",
-      },
+      body: { project_id: env.projectId, query: "infografik", workstream: "infographic" },
     });
-    expect(sOther.status).toBe(200);
-    const sOtherBody = (await sOther.json()) as { items: unknown[] };
-    expect(sOtherBody.items.length).toBe(0);
+    expect(sWs.status).toBe(200);
+    expect(((await sWs.json()) as { items: Array<{ id: string }> }).items.some((x) => x.id === memABody.memory_id)).toBe(true);
 
-    // Searching with top-level workstream="pilot-adaptive-01" finds it
-    const sSame = await api("/v1/memory/search", {
+    // Searching with filters.run_id="rerun-03" isolates out pilot-adaptive-01
+    const sOtherRun = await api("/v1/memory/search", {
       method: "POST",
       key: env.researchKey,
-      body: {
-        project_id: env.projectId,
-        query: "pilot-adaptive-01",
-        workstream: "pilot-adaptive-01",
-      },
+      body: { project_id: env.projectId, query: "infografik", filters: { run_id: "rerun-03" } },
     });
-    expect(sSame.status).toBe(200);
-    const sSameBody = (await sSame.json()) as { items: Array<{ id: string }> };
-    expect(sSameBody.items.some((x) => x.id === memABody.memory_id)).toBe(true);
+    expect(sOtherRun.status).toBe(200);
+    expect(((await sOtherRun.json()) as { items: unknown[] }).items.length).toBe(0);
 
-    // Conflicting top-level workstream vs filters.run_id -> 400 Bad Request
-    const sConflict = await api("/v1/memory/search", {
+    // Combining workstream + filters.run_id works without 400
+    const sBoth = await api("/v1/memory/search", {
       method: "POST",
       key: env.researchKey,
-      body: {
-        project_id: env.projectId,
-        query: "pilot-adaptive-01",
-        workstream: "rerun-03",
-        filters: { run_id: "pilot-adaptive-01" },
-      },
+      body: { project_id: env.projectId, query: "infografik", workstream: "infographic", filters: { run_id: "pilot-adaptive-01" } },
     });
-    expect(sConflict.status).toBe(400);
-    const sConflictBody = (await sConflict.json()) as { error: string };
-    expect(sConflictBody.error).toBe("CONFLICTING_RUN_ISOLATION");
+    expect(sBoth.status).toBe(200);
+    expect(((await sBoth.json()) as { items: Array<{ id: string }> }).items.some((x) => x.id === memABody.memory_id)).toBe(true);
   });
 
   it("Test 58 (Post-Rerun03): Non-QA task depending only on QA task ID cannot downgrade to completed and enforces producer approved", async () => {
@@ -732,10 +717,25 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     expect(qaRes.status).toBe(201);
     const qa = (await qaRes.json()) as { task_id: string };
 
-    // 3. Downstream non-QA task depending ONLY on qa.task_id (even attempting condition=completed)
-    const downRes = await api("/v1/tasks", {
+    // 3. Planner attempting QA gate relaxation (condition=completed) is rejected with 403
+    const plannerDowngradeRes = await api("/v1/tasks", {
       method: "POST",
       key: env.plannerKey,
+      body: {
+        project_id: env.projectId,
+        run_id: runId,
+        target_role: "architecture",
+        depends_on: [{ task_id: qa.task_id, condition: "completed" }],
+        objective: "Render after QA",
+        context_hash: await sha256Hex("down-qa-h"),
+      },
+    });
+    expect(plannerDowngradeRes.status).toBe(403);
+
+    // Even when operator requests condition=completed on a QA task, non-QA downstream still enforces producer approved
+    const downRes = await api("/v1/tasks", {
+      method: "POST",
+      key: env.operatorKey,
       body: {
         project_id: env.projectId,
         run_id: runId,
@@ -793,7 +793,7 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
 
     const qaApprove = await api(`/v1/tasks/${qa.task_id}/qa-review`, {
       method: "POST",
-      key: qaKey,
+      key: env.operatorKey,
       body: { decision: "APPROVED", quality_score: 92.0, notes: "LGTM" },
     });
     expect(qaApprove.status).toBe(200);

@@ -8,8 +8,10 @@ export default defineWorkersConfig({
     },
   },
   test: {
+    fileParallelism: false,
     poolOptions: {
       workers: {
+        singleWorker: true,
         wrangler: { configPath: "./wrangler.test.toml" },
         miniflare: {
           bindings: {

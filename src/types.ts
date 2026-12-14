@@ -11,6 +11,9 @@ export interface Env {
   MUSEHUB_BOOTSTRAP_TOKEN?: string;
   MUSEHUB_ARTIFACT_SIGNING_SECRET?: string;
   MUSEHUB_ARTIFACT_SIGNING_SECRET_PREV?: string;
+  GIT_COMMIT?: string;
+  BUILD_ID?: string;
+  COMPATIBILITY_DATE?: string;
 }
 
 export type AuthPrincipal =

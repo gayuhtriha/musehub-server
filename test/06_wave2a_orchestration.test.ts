@@ -271,6 +271,8 @@ describe("Wave 2A: Modular Skills, DAG, Multimodal R2, Elastic CTR-05, Optimizat
     });
     expect(tRes.status).toBe(201);
     const task = (await tRes.json()) as { task_id: string };
+    const cl48 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
+    expect(cl48.status).toBe(200);
 
     // 3-step Direct R2 Presigned Upload for artifact
     const initRes = await api("/v1/artifacts/upload-url", {
@@ -396,6 +398,8 @@ describe("Wave 2A: Modular Skills, DAG, Multimodal R2, Elastic CTR-05, Optimizat
     });
     expect(tRes.status).toBe(201);
     const task = (await tRes.json()) as { task_id: string };
+    const cl50 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: env.researchKey, body: {} });
+    expect(cl50.status).toBe(200);
 
     const artBefore = await api("/v1/artifacts", {
       method: "POST",

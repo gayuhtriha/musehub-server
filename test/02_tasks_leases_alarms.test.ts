@@ -57,6 +57,14 @@ describe("02 - Tasks, Leases, Fencing, Alarms, Approvals, Rotation, Wake & Dashb
     });
     expect(comp.status).toBe(200);
 
+    // QA-approve task so allow_cache can return verified result
+    const qaApprove = await api(`/v1/tasks/${t1.task_id}/qa-review`, {
+      method: "POST",
+      key: operatorKey,
+      body: { decision: "APPROVED", quality_score: 92 },
+    });
+    expect(qaApprove.status).toBe(200);
+
     // Second identical task should hit cache
     const c2 = await api("/v1/tasks", { method: "POST", key: operatorKey, body: createBody });
     expect(c2.status).toBe(200);

@@ -27,6 +27,8 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
       body: { project_id: projectId, target_role: "research", objective: "Artifact task" },
     });
     const { task_id } = (await cr.json()) as any;
+    const cl25 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey });
+    expect(cl25.status).toBe(200);
 
     // Valid markdown artifact
     const okRes = await api("/v1/artifacts", {
@@ -94,6 +96,8 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
       body: { project_id: projectId, target_role: "research", objective: "Download test" },
     });
     const { task_id } = (await cr.json()) as any;
+    const cl26 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey });
+    expect(cl26.status).toBe(200);
 
     const up = await api("/v1/artifacts", {
       method: "POST",
@@ -292,7 +296,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
     const badMem = (await badSkill.json()) as any;
     const badProm = await api(`/v1/memory/${badMem.memory_id}/promote`, {
       method: "POST",
-      key: plannerKey,
+      key: operatorKey,
       body: {},
     });
     expect(badProm.status).toBe(422);
@@ -314,7 +318,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
     });
     expect(goodSkill.status).toBe(201);
     const gs = (await goodSkill.json()) as any; gs.id = gs.memory_id;
-    await api(`/v1/memory/${gs.id}/promote`, { method: "POST", key: plannerKey, body: {} });
+    await api(`/v1/memory/${gs.id}/promote`, { method: "POST", key: operatorKey, body: {} });
 
     const s = await (
       await api("/v1/memory/search", {
@@ -350,7 +354,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
       idMap.set(c.id, created.memory_id);
       const prom = await api(`/v1/memory/${created.memory_id}/promote`, {
         method: "POST",
-        key: plannerKey,
+        key: operatorKey,
         body: {},
       });
       expect(prom.status).toBe(200);
