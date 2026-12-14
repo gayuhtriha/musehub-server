@@ -328,6 +328,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
               quality_score REAL,
               lease_duration_secs INTEGER NOT NULL DEFAULT 900,
               max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
+              timeout_secs INTEGER,
+              revision_count INTEGER NOT NULL DEFAULT 0,
+              max_revisions INTEGER NOT NULL DEFAULT 3,
               started_at TEXT,
               attempt_count INTEGER NOT NULL DEFAULT 0,
               max_attempts INTEGER NOT NULL DEFAULT 3,
@@ -383,7 +386,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
             context_json, acceptance_json, constraints_json, required_skills_json,
             execution_method, fallback_method, fallback_config_json, output_limit_words,
             token_budget, max_token_budget, reserved_tokens, token_used, is_pilot,
-            qa_status, quality_score, lease_duration_secs, max_runtime_secs, started_at,
+            qa_status, quality_score, lease_duration_secs, max_runtime_secs, timeout_secs, revision_count, max_revisions, started_at,
             attempt_count, max_attempts, fencing_token, lease_token_hash, lease_expires_at,
             result_hash, result_json, available_at, deadline_at, created_at, updated_at
           )
@@ -394,7 +397,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
             context_json, acceptance_json, constraints_json, ${sel("required_skills_json", "'[]'")},
             ${sel("execution_method", "'NATIVE'")}, ${sel("fallback_method", "NULL")}, ${sel("fallback_config_json", "'{}'")}, output_limit_words,
             token_budget, ${sel("max_token_budget", "token_budget")}, reserved_tokens, token_used, ${sel("is_pilot", "0")},
-            ${sel("qa_status", "'pending'")}, ${sel("quality_score", "NULL")}, lease_duration_secs, max_runtime_secs, started_at,
+            ${sel("qa_status", "'pending'")}, ${sel("quality_score", "NULL")}, lease_duration_secs, max_runtime_secs, ${sel("timeout_secs", "NULL")}, ${sel("revision_count", "0")}, ${sel("max_revisions", "3")}, started_at,
             attempt_count, max_attempts, fencing_token, lease_token_hash, lease_expires_at,
             result_hash, result_json, available_at, deadline_at, created_at, updated_at
           FROM _mig_tasks;
@@ -461,6 +464,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
     if (!postTasksCols.includes("is_pilot")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN is_pilot INTEGER NOT NULL DEFAULT 0;`);
     if (!postTasksCols.includes("qa_status")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN qa_status TEXT NOT NULL DEFAULT 'pending';`);
     if (!postTasksCols.includes("quality_score")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN quality_score REAL;`);
+    if (!postTasksCols.includes("timeout_secs")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN timeout_secs INTEGER;`);
+    if (!postTasksCols.includes("revision_count")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0;`);
+    if (!postTasksCols.includes("max_revisions")) this.sql.exec(`ALTER TABLE tasks ADD COLUMN max_revisions INTEGER NOT NULL DEFAULT 3;`);
 
     if (!artifactsCols.includes("upload_status")) this.sql.exec(`ALTER TABLE artifacts ADD COLUMN upload_status TEXT NOT NULL DEFAULT 'ready';`);
     if (!memCols.includes("mission_type")) this.sql.exec(`ALTER TABLE memory_entries ADD COLUMN mission_type TEXT NOT NULL DEFAULT 'general';`);
@@ -564,7 +570,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         max_runtime_secs: number;
         deadline_at: string | null;
       }>(
-        `SELECT id, project_id, assigned_node_id, target_role, attempt_count, max_attempts, reserved_tokens, started_at, max_runtime_secs, deadline_at
+        `SELECT id, project_id, assigned_node_id, target_role, attempt_count, max_attempts, reserved_tokens, started_at, COALESCE(timeout_secs, max_runtime_secs) AS max_runtime_secs, deadline_at
          FROM tasks
          WHERE status IN ('accepted', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
          ORDER BY lease_expires_at ASC
@@ -615,7 +621,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         taskId: row.id,
         nodeId: row.assigned_node_id,
         eventType: "lease_expired",
-        detail: { reason: "lease_grace_expired", next_status: nextStatus },
+        detail: { reason: runtimeExceeded ? "timeout_secs_exceeded" : "lease_grace_expired", next_status: nextStatus },
         nowIso,
       });
       insertTaskEventSync(this.sql, {
@@ -646,7 +652,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           max_runtime_secs: number;
           deadline_at: string | null;
         }>(
-          `SELECT id, project_id, assigned_node_id, reserved_tokens, started_at, max_runtime_secs, deadline_at
+          `SELECT id, project_id, assigned_node_id, reserved_tokens, started_at, COALESCE(timeout_secs, max_runtime_secs) AS max_runtime_secs, deadline_at
            FROM tasks
            WHERE status IN ('accepted', 'running')`
         )
@@ -797,7 +803,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
     const activeTasks = this.sql
       .exec<{ lease_expires_at: string | null; started_at: string | null; max_runtime_secs: number; deadline_at: string | null }>(
-        `SELECT lease_expires_at, started_at, max_runtime_secs, deadline_at
+        `SELECT lease_expires_at, started_at, COALESCE(timeout_secs, max_runtime_secs) AS max_runtime_secs, deadline_at
          FROM tasks WHERE status IN ('accepted', 'running')`
       )
       .toArray();
@@ -1349,6 +1355,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
       max_token_budget?: number;
       lease_duration_secs: number;
       max_runtime_secs: number;
+      timeout_secs?: number;
+      max_revisions?: number;
       side_effect_risk: string;
       priority: number;
       allow_cache: boolean;
@@ -1555,8 +1563,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
            status, side_effect_risk, priority, objective, context_json, acceptance_json,
            constraints_json, required_skills_json, execution_method, fallback_method, fallback_config_json,
            output_limit_words, token_budget, max_token_budget, is_pilot, lease_duration_secs,
-           max_runtime_secs, available_at, deadline_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           max_runtime_secs, timeout_secs, max_revisions, available_at, deadline_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         taskId,
         input.project_id,
         input.mission_id ?? null,
@@ -1584,6 +1592,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
         isPilot,
         input.lease_duration_secs,
         input.max_runtime_secs,
+        input.timeout_secs ?? null,
+        input.max_revisions ?? 3,
         availableAt,
         input.deadline_at ?? null,
         nowIso,
@@ -1738,7 +1748,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
                     t.acceptance_json, t.constraints_json, t.required_skills_json,
                     t.execution_method, t.fallback_method, t.fallback_config_json,
                     t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
-                    t.lease_duration_secs, t.max_runtime_secs, t.started_at, t.deadline_at, t.fencing_token
+                    t.lease_duration_secs, COALESCE(t.timeout_secs, t.max_runtime_secs) AS max_runtime_secs, t.started_at, t.deadline_at, t.fencing_token
              FROM tasks t
              JOIN project_nodes pn ON pn.project_id = t.project_id AND pn.node_id = ?
              JOIN projects p ON p.id = t.project_id AND p.status = 'active'
@@ -1947,7 +1957,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           max_runtime_secs: number;
           deadline_at: string | null;
         }>(
-          `SELECT id, status, assigned_node_id, fencing_token, lease_token_hash, started_at, max_runtime_secs, deadline_at
+          `SELECT id, status, assigned_node_id, fencing_token, lease_token_hash, started_at, COALESCE(timeout_secs, max_runtime_secs) AS max_runtime_secs, deadline_at
            FROM tasks WHERE id = ? LIMIT 1`,
           taskId
         )
@@ -2194,7 +2204,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         summary?: string;
         sample_artifact_id?: string | null;
       } | null = null;
-      let validatedQaTargets: Array<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null }> = [];
+      let validatedQaTargets: Array<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null; revision_count: number; max_revisions: number }> = [];
       let effectiveQaThreshold = 80.0;
 
       if (task.target_role === "qa") {
@@ -2229,8 +2239,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const targetIds = explicitTarget ? [explicitTarget] : depIds;
         for (const targetId of targetIds) {
           const upTask = this.sql
-            .exec<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null }>(
-              `SELECT id, project_id, mission_id, run_id, target_role, status, assigned_node_id FROM tasks WHERE id = ? LIMIT 1`,
+            .exec<{ id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: string; status: string; assigned_node_id: string | null; revision_count: number; max_revisions: number }>(
+              `SELECT id, project_id, mission_id, run_id, target_role, status, assigned_node_id, revision_count, max_revisions FROM tasks WHERE id = ? LIMIT 1`,
               targetId
             )
             .toArray()[0];
@@ -2334,12 +2344,26 @@ export class ControlPlaneDO extends DurableObject<Env> {
             this.sql.exec(`UPDATE tasks SET status = 'approved', qa_status = 'approved', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
             unblockedTaskIds.push(...this.satisfyDependenciesForUpstreamSync(upTask.id, nowIso, { nodeId }, true));
           } else if (rawDecision === "REVISION_REQUESTED") {
-            this.sql.exec(
-              `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
-              parsedScore, nowIso, nowIso, upTask.id
-            );
-            this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
-            bumpWakeEpochSync(this.sql, upTask.target_role, nowIso);
+            const nextRev = (upTask.revision_count ?? 0) + 1;
+            const maxRev = upTask.max_revisions ?? 3;
+            if (nextRev > maxRev) {
+              this.sql.exec(
+                `UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, revision_count = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?`,
+                parsedScore, nextRev, nowIso, upTask.id
+              );
+              this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
+              insertTaskEventSync(this.sql, {
+                taskId: upTask.id, nodeId, eventType: "failed",
+                detail: { reason: "max_revisions_exceeded", revision_count: nextRev, max_revisions: maxRev }, nowIso,
+              });
+            } else {
+              this.sql.exec(
+                `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, revision_count = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
+                parsedScore, nextRev, nowIso, nowIso, upTask.id
+              );
+              this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
+              bumpWakeEpochSync(this.sql, upTask.target_role, nowIso);
+            }
           } else {
             this.sql.exec(`UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, updated_at = ? WHERE id = ?`, parsedScore, nowIso, upTask.id);
             this.revokeDownstreamApprovalsSync(upTask.id, nowIso, { nodeId });
@@ -2510,8 +2534,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const hasMore = this.reconcileOverdueItemsSync();
       const nowIso = nowRfc3339();
       const task = this.sql
-        .exec<{ id: string; project_id: string; mission_id: string | null; status: string; target_role: string; assigned_node_id: string | null }>(
-          `SELECT id, project_id, mission_id, status, target_role, assigned_node_id FROM tasks WHERE id = ? LIMIT 1`,
+        .exec<{ id: string; project_id: string; mission_id: string | null; status: string; target_role: string; assigned_node_id: string | null; revision_count: number; max_revisions: number }>(
+          `SELECT id, project_id, mission_id, status, target_role, assigned_node_id, revision_count, max_revisions FROM tasks WHERE id = ? LIMIT 1`,
           taskId
         )
         .toArray()[0];
@@ -2560,14 +2584,31 @@ export class ControlPlaneDO extends DurableObject<Env> {
           true
         ));
       } else if (input.decision === "REVISION_REQUESTED") {
-        nextStatus = "queued";
-        nextQaStatus = "revision_requested";
-        this.sql.exec(
-          `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
-          input.quality_score, nowIso, nowIso, taskId
-        );
-        this.revokeDownstreamApprovalsSync(taskId, nowIso, { nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null });
-        bumpWakeEpochSync(this.sql, task.target_role, nowIso);
+        const nextRev = (task.revision_count ?? 0) + 1;
+        const maxRev = task.max_revisions ?? 3;
+        const revActor = { nodeId: principal.kind === "node" ? principal.nodeId : null, operatorId: principal.kind === "operator" ? principal.operatorId : null };
+        if (nextRev > maxRev) {
+          nextStatus = "failed";
+          nextQaStatus = "rejected";
+          this.sql.exec(
+            `UPDATE tasks SET status = 'failed', qa_status = 'rejected', quality_score = ?, revision_count = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?`,
+            input.quality_score, nextRev, nowIso, taskId
+          );
+          this.revokeDownstreamApprovalsSync(taskId, nowIso, revActor);
+          insertTaskEventSync(this.sql, {
+            taskId, ...revActor, eventType: "failed",
+            detail: { reason: "max_revisions_exceeded", revision_count: nextRev, max_revisions: maxRev }, nowIso,
+          });
+        } else {
+          nextStatus = "queued";
+          nextQaStatus = "revision_requested";
+          this.sql.exec(
+            `UPDATE tasks SET status = 'queued', qa_status = 'revision_requested', quality_score = ?, revision_count = ?, assigned_node_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL, available_at = ?, updated_at = ? WHERE id = ?`,
+            input.quality_score, nextRev, nowIso, nowIso, taskId
+          );
+          this.revokeDownstreamApprovalsSync(taskId, nowIso, revActor);
+          bumpWakeEpochSync(this.sql, task.target_role, nowIso);
+        }
       } else {
         nextStatus = "failed";
         nextQaStatus = "rejected";
@@ -2858,13 +2899,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async getArtifactMeta(artifactId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
+  async getArtifactMeta(
+    artifactId: string,
+    principal: AuthPrincipal,
+    scopeCheck?: { projectId?: string | null; runId?: string | null }
+  ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const row = this.sql
         .exec<{
           id: string;
           project_id: string;
           task_id: string;
+          run_id: string | null;
           node_id: string;
           kind: string;
           title: string;
@@ -2889,6 +2935,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
           .toArray()[0];
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
+      if (scopeCheck?.projectId && scopeCheck.projectId !== row.project_id) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      if (scopeCheck?.runId && scopeCheck.runId !== (row.run_id ?? null)) {
+        return { status: 403, body: { error: "RUN_ID_MISMATCH" } };
+      }
       return { status: 200, body: row };
     });
   }
@@ -2896,6 +2948,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
   async getArtifactForDownload(artifactId: string): Promise<{
     id: string;
     project_id: string;
+    run_id: string | null;
     title: string;
     mime_type: string;
     storage_backend: string;
@@ -2907,12 +2960,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
         .exec<{
           id: string;
           project_id: string;
+          run_id: string | null;
           title: string;
           mime_type: string;
           storage_backend: string;
           storage_key: string;
         }>(
-          `SELECT id, project_id, title, mime_type, storage_backend, storage_key FROM artifacts WHERE id = ? LIMIT 1`,
+          `SELECT id, project_id, run_id, title, mime_type, storage_backend, storage_key FROM artifacts WHERE id = ? LIMIT 1`,
           artifactId
         )
         .toArray()[0];
@@ -2997,7 +3051,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
                   acceptance_json, constraints_json, required_skills_json, execution_method,
                   fallback_method, fallback_config_json, output_limit_words, token_budget,
                   max_token_budget, reserved_tokens, token_used, is_pilot, qa_status,
-                  quality_score, lease_duration_secs, max_runtime_secs, started_at,
+                  quality_score, lease_duration_secs, max_runtime_secs, timeout_secs, revision_count, max_revisions, started_at,
                   attempt_count, max_attempts, fencing_token, lease_expires_at,
                   result_hash, result_json, available_at, deadline_at, created_at, updated_at
            FROM tasks WHERE id = ? LIMIT 1`,
@@ -3639,25 +3693,27 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async getArtifactUploadTarget(targetType: "artifact" | "input", id: string): Promise<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string; upload_status: string } | null> {
+  async getArtifactUploadTarget(targetType: "artifact" | "input", id: string): Promise<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string; upload_status: string; size_bytes: number; sha256: string | null } | null> {
     return this.ctx.storage.transactionSync(() => {
       if (targetType === "input") {
-        const row = this.sql.exec<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string | null; upload_status: string }>(
-          `SELECT id, project_id, mime_type, storage_backend, storage_key, upload_status FROM input_artifacts WHERE id = ? LIMIT 1`, id
+        const row = this.sql.exec<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string | null; upload_status: string; size_bytes: number; sha256: string | null }>(
+          `SELECT id, project_id, mime_type, storage_backend, storage_key, upload_status, size_bytes, sha256 FROM input_artifacts WHERE id = ? LIMIT 1`, id
         ).toArray()[0];
         return row && row.storage_key ? { ...row, storage_key: row.storage_key } : null;
       }
-      return this.sql.exec<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string; upload_status: string }>(
-        `SELECT id, project_id, mime_type, storage_backend, storage_key, upload_status FROM artifacts WHERE id = ? LIMIT 1`, id
+      return this.sql.exec<{ id: string; project_id: string; mime_type: string; storage_backend: string; storage_key: string; upload_status: string; size_bytes: number; sha256: string | null }>(
+        `SELECT id, project_id, mime_type, storage_backend, storage_key, upload_status, size_bytes, sha256 FROM artifacts WHERE id = ? LIMIT 1`, id
       ).toArray()[0] ?? null;
     });
   }
 
-  async saveUploadedBlobSync(targetType: "artifact" | "input", id: string, bytes: Uint8Array, sha256: string): Promise<void> {
+  async saveUploadedBlobSync(targetType: "artifact" | "input", id: string, bytes: Uint8Array, sha256: string, storeBlob: boolean = true): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
       if (targetType === "artifact") {
-        this.sql.exec(`INSERT OR REPLACE INTO artifact_blobs (artifact_id, content_blob, created_at) VALUES (?, ?, ?)`, id, bytes, nowIso);
+        if (storeBlob) {
+          this.sql.exec(`INSERT OR REPLACE INTO artifact_blobs (artifact_id, content_blob, created_at) VALUES (?, ?, ?)`, id, bytes, nowIso);
+        }
         this.sql.exec(`UPDATE artifacts SET sha256 = ?, size_bytes = ? WHERE id = ?`, sha256, bytes.byteLength, id);
       } else {
         this.sql.exec(`UPDATE input_artifacts SET sha256 = ?, size_bytes = ?, updated_at = ? WHERE id = ?`, sha256, bytes.byteLength, nowIso, id);
@@ -3671,13 +3727,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const normalizedSha = input.sha256.toLowerCase();
 
       if (input.input_id) {
-        const row = this.sql.exec<{ id: string; project_id: string; size_bytes: number; upload_status: string }>(
-          `SELECT id, project_id, size_bytes, upload_status FROM input_artifacts WHERE id = ? LIMIT 1`, input.input_id
+        const row = this.sql.exec<{ id: string; project_id: string; sha256: string | null; size_bytes: number; upload_status: string }>(
+          `SELECT id, project_id, sha256, size_bytes, upload_status FROM input_artifacts WHERE id = ? LIMIT 1`, input.input_id
         ).toArray()[0];
         if (!row) return { status: 404, body: { error: "INPUT_ARTIFACT_NOT_FOUND" } };
         if (principal.kind === "node") {
           const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, row.project_id, principal.nodeId).toArray()[0];
           if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        }
+        if (row.sha256 && row.sha256.toLowerCase() !== normalizedSha) {
+          return { status: 422, body: { error: "ARTIFACT_SHA256_MISMATCH", expected: row.sha256.toLowerCase(), actual: normalizedSha } };
+        }
+        if (input.size_bytes !== undefined && row.size_bytes > 0 && input.size_bytes !== row.size_bytes) {
+          return { status: 422, body: { error: "ARTIFACT_SIZE_MISMATCH", expected: row.size_bytes, actual: input.size_bytes } };
         }
         const finalSize = input.size_bytes ?? row.size_bytes;
         this.sql.exec(`UPDATE input_artifacts SET upload_status = 'ready', sha256 = ?, size_bytes = ?, updated_at = ? WHERE id = ?`, normalizedSha, finalSize, nowIso, row.id);
@@ -3688,13 +3750,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 200, body: { input_id: row.id, upload_status: "ready", sha256: normalizedSha, size_bytes: finalSize } };
       }
 
-      const row = this.sql.exec<{ id: string; project_id: string; size_bytes: number; upload_status: string }>(
-        `SELECT id, project_id, size_bytes, upload_status FROM artifacts WHERE id = ? LIMIT 1`, input.artifact_id!
+      const row = this.sql.exec<{ id: string; project_id: string; sha256: string; size_bytes: number; upload_status: string }>(
+        `SELECT id, project_id, sha256, size_bytes, upload_status FROM artifacts WHERE id = ? LIMIT 1`, input.artifact_id!
       ).toArray()[0];
       if (!row) return { status: 404, body: { error: "ARTIFACT_NOT_FOUND" } };
       if (principal.kind === "node") {
         const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, row.project_id, principal.nodeId).toArray()[0];
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      if (row.sha256 && row.sha256.toLowerCase() !== normalizedSha) {
+        return { status: 422, body: { error: "ARTIFACT_SHA256_MISMATCH", expected: row.sha256.toLowerCase(), actual: normalizedSha } };
+      }
+      if (input.size_bytes !== undefined && row.size_bytes > 0 && input.size_bytes !== row.size_bytes) {
+        return { status: 422, body: { error: "ARTIFACT_SIZE_MISMATCH", expected: row.size_bytes, actual: input.size_bytes } };
       }
       const finalSize = input.size_bytes ?? row.size_bytes;
       this.sql.exec(`UPDATE artifacts SET upload_status = 'ready', sha256 = ?, size_bytes = ? WHERE id = ?`, normalizedSha, finalSize, row.id);
@@ -3835,11 +3903,27 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async getInputForDownload(inputId: string): Promise<{ id: string; project_id: string; source_type: string; title: string; mime_type: string; storage_backend: string; storage_key: string | null; drive_url: string | null } | null> {
+  async getInputForDownload(
+    inputId: string,
+    principal: AuthPrincipal,
+    scopeProjectId?: string | null
+  ): Promise<{ status: number; error?: string; row?: { id: string; project_id: string; source_type: string; title: string; mime_type: string; storage_backend: string; storage_key: string | null; drive_url: string | null } }> {
     return this.ctx.storage.transactionSync(() => {
-      return this.sql.exec<{ id: string; project_id: string; source_type: string; title: string; mime_type: string; storage_backend: string; storage_key: string | null; drive_url: string | null }>(
+      const row = this.sql.exec<{ id: string; project_id: string; source_type: string; title: string; mime_type: string; storage_backend: string; storage_key: string | null; drive_url: string | null }>(
         `SELECT id, project_id, source_type, title, mime_type, storage_backend, storage_key, drive_url FROM input_artifacts WHERE id = ? LIMIT 1`, inputId
-      ).toArray()[0] ?? null;
+      ).toArray()[0];
+      if (!row) return { status: 404, error: "INPUT_ARTIFACT_NOT_FOUND" };
+      if (principal.kind === "node") {
+        const mem = this.sql.exec<{ node_id: string }>(
+          `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+          row.project_id, principal.nodeId
+        ).toArray()[0];
+        if (!mem) return { status: 403, error: "PROJECT_ACCESS_DENIED" };
+      }
+      if (scopeProjectId && scopeProjectId !== row.project_id) {
+        return { status: 403, error: "PROJECT_ACCESS_DENIED" };
+      }
+      return { status: 200, row };
     });
   }
 
@@ -4401,15 +4485,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const aiRes = (await this.env.AI.run("@cf/baai/bge-m3", { text: [input.query] })) as { data?: number[][] };
         const vec = aiRes.data?.[0];
         if (vec && vec.length > 0) {
-          const vecFilter: Record<string, any> = {};
+          const vecFilter: Record<string, any> = {
+            project_id: input.include_shared_skill ? { $in: [input.project_id, "__shared__"] } : input.project_id,
+            status: input.filters?.status ?? "active",
+          };
+          if (filterWorkstream) vecFilter.workstream = filterWorkstream;
           if (input.filters?.mission_type) vecFilter.mission_type = input.filters.mission_type;
           if (input.filters?.tool_used) vecFilter.tool_used = input.filters.tool_used;
           if (input.filters?.sop_locked !== undefined) vecFilter.sop_locked = input.filters.sop_locked;
-          if (input.filters?.status) vecFilter.status = input.filters.status;
           if (input.filters?.min_quality_score !== undefined) vecFilter.quality_score = { $gte: input.filters.min_quality_score };
           const matches = await this.env.MEMORY_VECTORIZE.query(vec, {
             topK: input.top_k * 3,
-            filter: Object.keys(vecFilter).length > 0 ? vecFilter : { status: "active" },
+            filter: vecFilter,
           });
           for (const m of matches.matches) vecScores.set(m.id, m.score);
         }
@@ -4536,8 +4623,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
           });
         } else {
           const memData = this.ctx.storage.transactionSync(() => {
-            return this.sql.exec<{ project_id: string | null; scope: string; status: string; title: string; summary_compact: string; mission_type: string; tool_used: string; sop_locked: number; quality_score: number }>(
-              `SELECT project_id, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE id = ? LIMIT 1`, row.memory_id
+            return this.sql.exec<{ project_id: string | null; workstream: string; scope: string; status: string; title: string; summary_compact: string; mission_type: string; tool_used: string; sop_locked: number; quality_score: number }>(
+              `SELECT project_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE id = ? LIMIT 1`, row.memory_id
             ).toArray()[0];
           });
 
@@ -4560,6 +4647,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
             values: vec,
             metadata: {
               project_id: memData.project_id ?? "__shared__",
+              workstream: memData.workstream || "general",
               scope: memData.scope,
               status: memData.status,
               mission_type: memData.mission_type || "general",
@@ -4607,8 +4695,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
     const batchSize = Math.min(Math.max(1, options.batch_size ?? 25), 50);
     const afterId = options.cursor ?? "";
     const rows = this.ctx.storage.transactionSync(() => {
-      return this.sql.exec<{ id: string; project_id: string | null; scope: string; status: string; title: string; summary_compact: string; mission_type: string | null; tool_used: string | null; sop_locked: number | null; quality_score: number | null }>(
-        `SELECT id, project_id, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE status = 'active' AND id > ? ORDER BY id ASC LIMIT ?`,
+      return this.sql.exec<{ id: string; project_id: string | null; workstream: string | null; scope: string; status: string; title: string; summary_compact: string; mission_type: string | null; tool_used: string | null; sop_locked: number | null; quality_score: number | null }>(
+        `SELECT id, project_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE status = 'active' AND id > ? ORDER BY id ASC LIMIT ?`,
         afterId, batchSize
       ).toArray();
     });
@@ -4627,7 +4715,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         items.push({
           id: r.id, values: vec,
           metadata: {
-            project_id: r.project_id ?? "__shared__", scope: r.scope, status: "APPROVED",
+            project_id: r.project_id ?? "__shared__", workstream: r.workstream || "general", scope: r.scope, status: "APPROVED",
             mission_type: r.mission_type || "general", tool_used: r.tool_used || "legacy_v1",
             sop_locked: Boolean(r.sop_locked ?? 0), quality_score: Number(r.quality_score ?? 85.0),
           },

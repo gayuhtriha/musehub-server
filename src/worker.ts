@@ -670,10 +670,22 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
     return c.json({ error: elig.error ?? "UPLOAD_NOT_ELIGIBLE" }, (elig.status ?? 403) as 403);
   }
 
+  if (parsed.data.size_bytes !== undefined && parsed.data.size_bytes !== decodedBytes.byteLength) {
+    return c.json(
+      { error: "ARTIFACT_SIZE_MISMATCH", expected: parsed.data.size_bytes, actual: decodedBytes.byteLength },
+      422
+    );
+  }
   const digestBuf = await crypto.subtle.digest("SHA-256", decodedBytes);
   const sha256 = Array.from(new Uint8Array(digestBuf))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+  if (parsed.data.sha256 !== undefined && parsed.data.sha256.toLowerCase() !== sha256) {
+    return c.json(
+      { error: "ARTIFACT_SHA256_MISMATCH", expected: parsed.data.sha256.toLowerCase(), actual: sha256 },
+      422
+    );
+  }
 
   const artifactId = uid("art");
   const nodeId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
@@ -728,7 +740,12 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
 app.get("/v1/artifacts/:artifactId", requireAuth("any"), async (c) => {
   const principal = c.get("principal");
   const artifactId = (c.req.param("artifactId") ?? "");
-  const res = await getControlPlaneStub(c.env).getArtifactMeta(artifactId, principal);
+  const scopeProjectId = c.req.query("project_id") ?? null;
+  const scopeRunId = c.req.query("run_id") ?? null;
+  const res = await getControlPlaneStub(c.env).getArtifactMeta(artifactId, principal, {
+    projectId: scopeProjectId,
+    runId: scopeRunId,
+  });
   if (res.status !== 200) {
     return c.json(res.body, res.status as 404);
   }
@@ -781,6 +798,14 @@ app.get("/v1/artifacts/:artifactId/download", async (c) => {
   const valid = await verifyArtifactHmac(secrets, artifactId, art.project_id, expEpoch, sig);
   if (!valid) {
     return c.json({ error: "INVALID_SIGNATURE" }, 403);
+  }
+  const qProjectId = c.req.query("project_id");
+  if (qProjectId && qProjectId !== art.project_id) {
+    return c.json({ error: "PROJECT_ACCESS_DENIED" }, 403);
+  }
+  const qRunId = c.req.query("run_id");
+  if (qRunId && qRunId !== (art.run_id ?? null)) {
+    return c.json({ error: "RUN_ID_MISMATCH" }, 403);
   }
 
   const safeFilename = art.title.replace(/[^\w.\- ]+/g, "_").trim() || artifactId;
@@ -1067,13 +1092,24 @@ async function handleSignedUpload(c: Context<{ Bindings: Env; Variables: AppVari
 
   const buf = await c.req.arrayBuffer();
   const bytes = new Uint8Array(buf);
+  if (target.size_bytes > 0 && target.size_bytes !== bytes.byteLength) {
+    return c.json(
+      { error: "ARTIFACT_SIZE_MISMATCH", expected: target.size_bytes, actual: bytes.byteLength },
+      422
+    );
+  }
   const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
   const sha256 = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const hdrSha = c.req.header("x-artifact-sha256")?.trim().toLowerCase();
+  if (hdrSha && hdrSha !== sha256) {
+    return c.json({ error: "ARTIFACT_SHA256_MISMATCH", expected: hdrSha, actual: sha256 }, 422);
+  }
 
   if (target.storage_backend === "r2" && c.env.ARTIFACTS_R2) {
     await c.env.ARTIFACTS_R2.put(target.storage_key, bytes, { httpMetadata: { contentType: target.mime_type }, customMetadata: { sha256, project_id: target.project_id } });
+    await stub.saveUploadedBlobSync(targetType, id, bytes, sha256, false);
   } else {
-    await stub.saveUploadedBlobSync(targetType, id, bytes, sha256);
+    await stub.saveUploadedBlobSync(targetType, id, bytes, sha256, true);
   }
   return c.json({ uploaded: true, target_type: targetType, id, size_bytes: bytes.byteLength, sha256 }, 200);
 }
@@ -1148,8 +1184,14 @@ app.post("/v1/missions/:missionId/inputs", requireAuth("any"), async (c) => {
   if (!parsed.data.content_base64) return c.json({ error: "CONTENT_BASE64_REQUIRED_FOR_DIRECT_UPLOAD" }, 400);
   let bytes: Uint8Array;
   try { bytes = base64ToUint8Array(parsed.data.content_base64); } catch { return c.json({ error: "INVALID_BASE64" }, 400); }
+  if (parsed.data.size_bytes !== undefined && parsed.data.size_bytes !== bytes.byteLength) {
+    return c.json({ error: "ARTIFACT_SIZE_MISMATCH", expected: parsed.data.size_bytes, actual: bytes.byteLength }, 422);
+  }
   const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
   const sha256 = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  if (parsed.data.sha256 !== undefined && parsed.data.sha256.toLowerCase() !== sha256) {
+    return c.json({ error: "ARTIFACT_SHA256_MISMATCH", expected: parsed.data.sha256.toLowerCase(), actual: sha256 }, 422);
+  }
   const storageKey = `projects/${access.projectId}/inputs/${inputId}`;
   if (c.env.ARTIFACTS_R2) {
     await c.env.ARTIFACTS_R2.put(storageKey, bytes, { httpMetadata: { contentType: parsed.data.mime_type }, customMetadata: { sha256, project_id: access.projectId } });
@@ -1173,9 +1215,12 @@ app.patch("/v1/inputs/:inputId/extraction", requireAuth("any"), async (c) => {
 });
 
 app.get("/v1/inputs/:inputId/download", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
   const inputId = c.req.param("inputId") ?? "";
-  const inp = await getControlPlaneStub(c.env).getInputForDownload(inputId);
-  if (!inp) return c.json({ error: "INPUT_ARTIFACT_NOT_FOUND" }, 404);
+  const scopeProjectId = c.req.query("project_id") ?? null;
+  const dlRes = await getControlPlaneStub(c.env).getInputForDownload(inputId, principal, scopeProjectId);
+  if (dlRes.status !== 200 || !dlRes.row) return c.json({ error: dlRes.error ?? "INPUT_ARTIFACT_NOT_FOUND" }, dlRes.status as 404);
+  const inp = dlRes.row;
   if (inp.source_type === "GOOGLE_DRIVE") return c.json({ input_id: inp.id, source_type: inp.source_type, drive_url: inp.drive_url }, 200);
   if (inp.storage_key && c.env.ARTIFACTS_R2) {
     const obj = await c.env.ARTIFACTS_R2.get(inp.storage_key);

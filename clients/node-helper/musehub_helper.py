@@ -21,6 +21,8 @@ import hashlib
 import json
 import os
 import random
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -36,7 +38,7 @@ USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
-HELPER_VERSION = "5.6.0"
+HELPER_VERSION = "5.7.0"
 REDACTED = "[REDACTED_IN_CHECKPOINT]"
 CONNECTOR_AUTH_MARKER = "__MUSEHUB_CUSTOM_CONNECTOR__"
 
@@ -478,13 +480,63 @@ def cmd_claim(args: argparse.Namespace) -> int:
         redacted_json = json.dumps(redact_for_stdout(resp), ensure_ascii=False)
         on_task_cmd = getattr(args, "on_task_cmd", None)
         if on_task_cmd:
-            proc = subprocess.run(
-                on_task_cmd,
-                input=redacted_json,
-                text=True,
-                shell=True,
-            )
-            return proc.returncode
+            safe_tid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in str(resp["task_id"]))
+            task_workdir = tempfile.mkdtemp(prefix=f"musehub-task-{safe_tid}-")
+            try:
+                os.chmod(task_workdir, 0o700)
+            except OSError:
+                pass
+            child_env = os.environ.copy()
+            child_env["MUSEHUB_TASK_WORKDIR"] = task_workdir
+            child_env["TMPDIR"] = task_workdir
+            child_env["TEMP"] = task_workdir
+            child_env["TMP"] = task_workdir
+            child_env["MUSEHUB_TASK_ID"] = str(resp["task_id"])
+
+            timeout_val = getattr(args, "task_timeout", None)
+            if timeout_val is None:
+                raw_to = (os.environ.get("MUSEHUB_TASK_TIMEOUT_SECS") or "").strip()
+                if raw_to:
+                    timeout_val = float(raw_to)
+            if timeout_val is not None and timeout_val <= 0:
+                timeout_val = None
+
+            try:
+                proc = subprocess.Popen(
+                    on_task_cmd,
+                    stdin=subprocess.PIPE,
+                    text=True,
+                    shell=True,
+                    env=child_env,
+                    start_new_session=True,
+                )
+                try:
+                    proc.communicate(input=redacted_json, timeout=timeout_val)
+                except subprocess.TimeoutExpired:
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(pgid, signal.SIGKILL)
+                            proc.wait()
+                    except ProcessLookupError:
+                        pass
+                    sys.stderr.write(
+                        json.dumps(
+                            {
+                                "error": "task_cmd_timeout",
+                                "task_id": resp["task_id"],
+                                "timeout_secs": timeout_val,
+                            }
+                        )
+                        + "\n"
+                    )
+                    return 124
+                return int(proc.returncode or 0)
+            finally:
+                shutil.rmtree(task_workdir, ignore_errors=True)
         print(redacted_json)
         return 0
     finally:

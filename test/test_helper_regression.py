@@ -266,13 +266,87 @@ class HelperRegressionTest(unittest.TestCase):
             ):
                 rc = musehub_helper.cmd_node_heartbeat(argparse.Namespace(quota_state=None))
             self.assertEqual(rc, 0)
-            self.assertEqual(captured["body"]["helper_version"], "5.6.0")
+            self.assertEqual(captured["body"]["helper_version"], "5.7.0")
             expected_sha = hashlib.sha256((HELPER_DIR / "musehub_helper.py").read_bytes()).hexdigest()
             self.assertEqual(captured["body"]["helper_sha256"], expected_sha)
 
         cron_script = (REPO_ROOT / "scripts" / "bootstrap-worker-vm.sh").read_text(encoding="utf-8")
         self.assertIn("flock -n /var/lock/musehub-claim.lock", cron_script)
 
+
+    def test_sprint1b_isolated_task_workdir_and_cleanup(self) -> None:
+        sub_dir = self.state_dir / "workdir_iso"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        workdir_record = self.state_dir / "recorded_workdir.txt"
+        env = {
+            "MUSEHUB_API_URL": "https://x.test",
+            "MUSEHUB_NODE_ID": "CTR-02",
+            "MUSEHUB_NODE_KEY": "k",
+            "MUSEHUB_STATE_DIR": str(sub_dir),
+        }
+        with patch.dict(os.environ, env):
+            def fake_claim(method, url, **kw):
+                return 200, {
+                    "task_id": "tsk_iso_01",
+                    "project_id": "p",
+                    "role": "research",
+                    "fencing_token": 1,
+                    "lease_token": "tok",
+                    "lease_expires_at": "2026-12-31T00:00:00Z",
+                }
+
+            cmd = (
+                f"{sys.executable} -c \"import os, pathlib; "
+                f"assert os.environ['MUSEHUB_TASK_WORKDIR'] == os.environ['TMPDIR']; "
+                f"p = pathlib.Path(os.environ['MUSEHUB_TASK_WORKDIR']); "
+                f"(p / 'chromium-profile').mkdir(); "
+                f"pathlib.Path('{workdir_record}').write_text(str(p))\""
+            )
+            with patch.object(musehub_helper, "http_json", side_effect=fake_claim), patch.object(
+                sys, "stdout", io.StringIO()
+            ):
+                rc = musehub_helper.cmd_claim(argparse.Namespace(on_task_cmd=cmd))
+            self.assertEqual(rc, 0)
+            recorded_path = Path(workdir_record.read_text(encoding="utf-8").strip())
+            self.assertFalse(recorded_path.exists())
+
+    def test_sprint1b_timeout_kills_process_group_and_cleans_workdir(self) -> None:
+        sub_dir = self.state_dir / "workdir_to"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        workdir_record = self.state_dir / "recorded_to_workdir.txt"
+        env = {
+            "MUSEHUB_API_URL": "https://x.test",
+            "MUSEHUB_NODE_ID": "CTR-02",
+            "MUSEHUB_NODE_KEY": "k",
+            "MUSEHUB_STATE_DIR": str(sub_dir),
+        }
+        with patch.dict(os.environ, env):
+            def fake_claim(method, url, **kw):
+                return 200, {
+                    "task_id": "tsk_to_01",
+                    "project_id": "p",
+                    "role": "research",
+                    "fencing_token": 1,
+                    "lease_token": "tok",
+                    "lease_expires_at": "2026-12-31T00:00:00Z",
+                }
+
+            cmd = (
+                f"{sys.executable} -c \"import os, pathlib, time; "
+                f"pathlib.Path('{workdir_record}').write_text(os.environ['MUSEHUB_TASK_WORKDIR']); "
+                f"time.sleep(10)\""
+            )
+            t0 = time.time()
+            with patch.object(musehub_helper, "http_json", side_effect=fake_claim), patch.object(
+                sys, "stderr", io.StringIO()
+            ) as err_buf, patch.object(sys, "stdout", io.StringIO()):
+                rc = musehub_helper.cmd_claim(argparse.Namespace(on_task_cmd=cmd, task_timeout=0.3))
+            dt = time.time() - t0
+            self.assertEqual(rc, 124)
+            self.assertLess(dt, 3.0)
+            self.assertIn("task_cmd_timeout", err_buf.getvalue())
+            recorded_path = Path(workdir_record.read_text(encoding="utf-8").strip())
+            self.assertFalse(recorded_path.exists())
 
 if __name__ == "__main__":
     unittest.main()
