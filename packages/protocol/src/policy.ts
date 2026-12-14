@@ -2,12 +2,20 @@
 
 const TOKEN_PREFIXES = [
   "sk-",
+  "sk_live_",
+  "sk_test_",
   "ghp_",
+  "gho_",
+  "ghs_",
   "github_pat_",
+  "glpat-",
+  "npm_",
   "xoxb-",
   "xoxp-",
+  "xoxa-",
   "AIza",
   "AKIA",
+  "ASIA",
   "mh_n_",
   "mh_op_",
 ] as const;
@@ -21,6 +29,8 @@ const HEADER_PREFIXES = [
   "authorization:",
   "-----begin ",
 ] as const;
+
+const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 
 function isTokenChar(code: number): boolean {
   return (
@@ -45,7 +55,61 @@ function decodePctLinear(input: string): string {
   }
 }
 
-function scanSinglePass(text: string): { found: boolean; redacted: string } {
+function shannonEntropy(str: string): number {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i]!;
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let ent = 0;
+  for (const c of counts.values()) {
+    const p = c / str.length;
+    ent -= p * Math.log2(p);
+  }
+  return ent;
+}
+
+function isHighEntropyToken(word: string): boolean {
+  if (word.length < 32 || word.length > 128) return false;
+  if (/^[a-f0-9]+$/i.test(word)) return false; // Exclude pure hex SHA-256 / MD5 hashes
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(word)) return false; // Exclude UUIDs
+  if (/^(.)\1+$/.test(word)) return false;
+  let hasUpper = false;
+  let hasLower = false;
+  let hasDigit = false;
+  for (let i = 0; i < word.length; i++) {
+    const c = word.charCodeAt(i);
+    if (c >= 65 && c <= 90) hasUpper = true;
+    else if (c >= 97 && c <= 122) hasLower = true;
+    else if (c >= 48 && c <= 57) hasDigit = true;
+  }
+  if (!(hasUpper && hasLower && hasDigit)) return false;
+  return shannonEntropy(word) >= 3.5;
+}
+
+function tryDecodeBase64Token(word: string): string | null {
+  if (word.length < 24 || word.length > 512) return null;
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(word)) return null;
+  try {
+    const std = word.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = std.length % 4 === 0 ? std : std + "=".repeat(4 - (std.length % 4));
+    const bin = atob(padded);
+    // Only inspect if mostly printable ASCII
+    let printable = 0;
+    for (let i = 0; i < bin.length; i++) {
+      const c = bin.charCodeAt(i);
+      if (c >= 32 && c <= 126) printable++;
+    }
+    if (bin.length >= 16 && printable / bin.length >= 0.85) {
+      return bin;
+    }
+  } catch {
+    // Not valid base64
+  }
+  return null;
+}
+
+function scanSinglePass(text: string, allowBase64Decode = true): { found: boolean; redacted: string } {
   const normalized = decodePctLinear(text);
   const len = normalized.length;
   const lower = normalized.toLowerCase();
@@ -59,7 +123,6 @@ function scanSinglePass(text: string): { found: boolean; redacted: string } {
 
     for (const p of TOKEN_PREFIXES) {
       if (normalized.startsWith(p, i)) {
-        // Ensure token has sufficient length (>= 12 chars after prefix or total >= 16)
         let j = i + p.length;
         while (j < len && isTokenChar(normalized.charCodeAt(j))) j++;
         if (j - i >= 16) {
@@ -105,7 +168,32 @@ function scanSinglePass(text: string): { found: boolean; redacted: string } {
     }
   }
 
-  return { found, redacted: out.join("") };
+  let redacted = out.join("");
+
+  // Check JWTs
+  JWT_REGEX.lastIndex = 0;
+  if (JWT_REGEX.test(redacted)) {
+    found = true;
+    redacted = redacted.replace(JWT_REGEX, "[REDACTED_SECRET]");
+  }
+
+  // Check high-entropy tokens and base64-wrapped secrets on token boundaries
+  redacted = redacted.replace(/[A-Za-z0-9+/_=-]{24,512}/g, (token) => {
+    if (allowBase64Decode) {
+      const decoded = tryDecodeBase64Token(token);
+      if (decoded && scanSinglePass(decoded, false).found) {
+        found = true;
+        return "[REDACTED_SECRET]";
+      }
+    }
+    if (isHighEntropyToken(token)) {
+      found = true;
+      return "[REDACTED_SECRET]";
+    }
+    return token;
+  });
+
+  return { found, redacted };
 }
 
 export function detectSecrets(text: string): boolean {
@@ -138,11 +226,25 @@ export function validateSharedSkillSanitization(
   projectNames: string[] = [],
   nodeIds: string[] = []
 ): { ok: boolean; reason?: string } {
-  const internalIdMatch = /\b((?:prj|tsk|art|mem)_[a-z0-9_-]+|ctr-\d+)\b/i.exec(text);
+  const internalIdMatch = /\b((?:prj|tsk|art|mem|run|msn|apr)_[a-z0-9_-]+|ctr-\d+)\b/i.exec(text);
   if (internalIdMatch) {
     return {
       ok: false,
       reason: `shared_skill tidak boleh menyebut ID internal (${internalIdMatch[0]})`,
+    };
+  }
+  const emailMatch = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.exec(text);
+  if (emailMatch) {
+    return {
+      ok: false,
+      reason: `shared_skill tidak boleh memuat alamat email (${emailMatch[0]})`,
+    };
+  }
+  const phoneMatch = /(?:\+62|08)[\s.-]?(?:\d[\s.-]?){7,13}\d|\+\d{1,3}[\s.-]?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{3,5}/.exec(text);
+  if (phoneMatch) {
+    return {
+      ok: false,
+      reason: `shared_skill tidak boleh memuat nomor telepon (${phoneMatch[0]})`,
     };
   }
   const lower = text.toLowerCase();

@@ -13,10 +13,12 @@ import {
   WORKLOAD_MODES,
 } from "./enums.js";
 
+export const IdSlug = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/, "Must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$");
+
 export const CreateTaskSchema = z.object({
   project_id: z.string().min(1).max(128),
   mission_id: z.string().min(1).max(128).nullable().optional(),
-  run_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: IdSlug.nullable().optional(),
   parent_task_id: z.string().min(1).max(128).nullable().optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
   target_role: z.string().regex(ROLE_SLUG_REGEX, 'Role must match ^[a-z0-9][a-z0-9_-]{1,31}$'),
@@ -68,6 +70,18 @@ export const CompleteTaskSchema = z.object({
   result: z.record(z.unknown()),
 });
 
+export const QaResultSchema = z.object({
+  decision: z.enum(QA_DECISIONS),
+  quality_score: z.number().min(0).max(100),
+  min_quality_threshold: z.number().min(0).max(100).optional(),
+  reviewed_task_id: z.string().min(1).max(128).optional(),
+  target_task_id: z.string().min(1).max(128).optional(),
+  rubric: z.record(z.unknown()).optional(),
+  notes: z.string().max(2000).optional(),
+  summary: z.string().max(2000).optional(),
+  sample_artifact_id: z.string().min(1).max(128).nullable().optional(),
+}).passthrough();
+
 export const FailTaskSchema = z.object({
   lease_token: z.string().min(1).optional(),
   fencing_token: z.number().int().positive(),
@@ -95,7 +109,7 @@ export const CancelTaskSchema = z.object({
 
 export const BatchTaskStatusSchema = z.object({
   task_ids: z.array(z.string().min(1).max(128)).min(1).max(50),
-  run_id: z.string().min(1).max(128).optional(),
+  run_id: IdSlug.optional(),
   include_artifacts: z.boolean().optional().default(false),
 });
 
@@ -113,7 +127,7 @@ export const RotateNodeKeySchema = z.object({
 export const CreateArtifactSchema = z.object({
   project_id: z.string().min(1),
   task_id: z.string().min(1),
-  run_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: IdSlug.nullable().optional(),
   kind: z.string().min(1).max(64),
   title: z.string().min(1).max(256),
   version: z.number().int().min(1).max(1000).optional().default(1),
@@ -127,7 +141,7 @@ export const ArtifactUploadUrlSchema = z.object({
   project_id: z.string().min(1).max(128),
   task_id: z.string().min(1).max(128).nullable().optional(),
   mission_id: z.string().min(1).max(128).nullable().optional(),
-  run_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: IdSlug.nullable().optional(),
   target_type: z.enum(["artifact", "input"]).optional().default("artifact"),
   kind: z.string().min(1).max(64).optional().default("report"),
   title: z.string().min(1).max(256),
@@ -149,7 +163,7 @@ export const ArtifactConfirmSchema = z.object({
 
 export const CreateMissionSchema = z.object({
   project_id: z.string().min(1).max(128),
-  run_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: IdSlug.nullable().optional(),
   title: z.string().min(1).max(256),
   objective: z.string().min(1).max(16000),
   mission_type: z.string().min(1).max(64).optional().default("general"),
@@ -215,7 +229,7 @@ export const DecideOptimizationProposalSchema = z.object({
 
 export const MemoryProposeSchema = z.object({
   project_id: z.string().min(1).nullable().optional(),
-  run_id: z.string().min(1).max(128).nullable().optional(),
+  run_id: IdSlug.nullable().optional(),
   workstream: z.string().min(1).max(128),
   scope: z.enum(MEMORY_SCOPES),
   memory_type: z.enum(MEMORY_TYPES),
@@ -259,7 +273,7 @@ export const MemoryRelationSchema = z.object({
 });
 
 export const MemorySearchFiltersSchema = z.object({
-  run_id: z.string().min(1).max(128).optional(),
+  run_id: IdSlug.optional(),
   mission_type: z.string().min(1).max(64).optional(),
   tool_used: z.string().min(1).max(64).optional(),
   status: z.string().min(1).max(32).optional(),
@@ -316,4 +330,6 @@ export const NodeHeartbeatSchema = z.object({
   quota_state: z.enum(["ok", "low", "cooldown"]).optional(),
   skills: z.array(z.string().min(1).max(64)).max(32).optional(),
   capabilities: z.record(z.unknown()).optional(),
+  helper_version: z.string().min(1).max(64).optional(),
+  helper_sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
 }).optional().default({});

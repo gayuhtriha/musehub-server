@@ -25,6 +25,8 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
       body: { project_id: projectId, target_role: "research", objective: "R2 PDF upload" },
     });
     const { task_id } = (await cr.json()) as any;
+    const cl32 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey, body: {} });
+    expect(cl32.status).toBe(200);
 
     const r2Store = new Map<string, Uint8Array>();
     const mockR2 = {
@@ -88,6 +90,8 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
       body: { project_id: projectId, target_role: "research", objective: "R2 orphan test" },
     });
     const { task_id } = (await cr.json()) as any;
+    const cl33 = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey, body: {} });
+    expect(cl33.status).toBe(200);
 
     const deletedKeys: string[] = [];
     const r2Store = new Map<string, Uint8Array>();
@@ -281,6 +285,9 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
       body: { project_id: projectId, run_id: runId, target_role: "research", objective: "Worker R2 path" },
     });
     const { task_id } = (await cr.json()) as any;
+    const cl56a = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey, body: {} });
+    expect(cl56a.status).toBe(200);
+    const cl56aBody = (await cl56a.json()) as any;
 
     const r2Store = new Map<string, Uint8Array>();
     const mockR2 = {
@@ -316,6 +323,15 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
     expect(upJson.storage_backend).toBe("r2");
     expect(r2Store.has(`projects/${projectId}/runs/${runId}/artifacts/${upJson.artifact_id}`)).toBe(true);
 
+    // Complete first task so CTR-02 can claim the legacy task
+    const comp56a = await api(`/v1/tasks/${task_id}/complete`, {
+      method: "POST",
+      key: researchKey,
+      headers: { "X-Lease-Token": cl56aBody.lease_token },
+      body: { fencing_token: cl56aBody.fencing_token, summary: "done", result: { ok: true } },
+    });
+    expect(comp56a.status).toBe(200);
+
     // Backward compatibility: artifact without run_id uses legacy key projects/{project_id}/artifacts/{artifact_id} and downloads cleanly
     const crNoRun = await api("/v1/tasks", {
       method: "POST",
@@ -323,6 +339,8 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
       body: { project_id: projectId, target_role: "research", objective: "Legacy R2 path without run_id" },
     });
     const { task_id: taskNoRunId } = (await crNoRun.json()) as any;
+    const cl56b = await api("/v1/nodes/CTR-02/claim", { method: "POST", key: researchKey, body: {} });
+    expect(cl56b.status).toBe(200);
     const upLegacyRes = await worker.fetch(
       new Request("https://example.com/v1/artifacts", {
         method: "POST",

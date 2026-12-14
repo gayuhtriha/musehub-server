@@ -45,7 +45,10 @@ CREATE TABLE IF NOT EXISTS nodes (
   api_key_prefix TEXT NOT NULL,
   key_rotated_at TEXT,
   last_heartbeat_at TEXT,
+  last_claim_at TEXT,
   last_seen_at TEXT,
+  helper_version TEXT,
+  helper_sha256 TEXT,
   cooldown_until TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -94,7 +97,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
   run_id TEXT,
   parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-  idempotency_key TEXT UNIQUE,
+  idempotency_key TEXT,
   protocol_version INTEGER NOT NULL DEFAULT 1,
   context_hash TEXT NOT NULL,
   allow_cache INTEGER NOT NULL DEFAULT 0,
@@ -141,6 +144,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_project_list ON tasks(project_id, status, c
 CREATE INDEX IF NOT EXISTS idx_tasks_cursor_list ON tasks(status, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_active_node ON tasks(assigned_node_id, status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_cache_lookup ON tasks(project_id, context_hash, status, cache_expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idem ON tasks(project_id, COALESCE(run_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_run_id ON tasks(run_id, status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS task_dependencies (
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -159,7 +164,7 @@ CREATE TABLE IF NOT EXISTS task_events (
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   node_id TEXT,
   operator_id TEXT,
-  event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','cancelled','superseded')),
+  event_type TEXT NOT NULL CHECK (event_type IN ('created','claim_hit','approval_decided','completed','failed','timeout','quota_cooldown','lease_expired','failover','dead_letter','waiting_approval','approval_expired','policy_blocked','budget_exceeded','qa_reviewed','dag_unblocked','needs_review','cancelled','superseded')),
   detail_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
@@ -198,6 +203,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   UNIQUE(task_id, kind, version)
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_list ON artifacts(project_id, task_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(project_id, run_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS artifact_blobs (
   artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -234,7 +240,7 @@ CREATE TABLE IF NOT EXISTS task_qa_reviews (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  reviewer_node_id TEXT NOT NULL REFERENCES nodes(id),
+  reviewer_node_id TEXT REFERENCES nodes(id),
   decision TEXT NOT NULL CHECK (decision IN ('APPROVED', 'REJECTED', 'REVISION_REQUESTED')),
   quality_score REAL NOT NULL CHECK (quality_score >= 0 AND quality_score <= 100),
   rubric_json TEXT NOT NULL DEFAULT '{}',

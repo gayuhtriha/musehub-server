@@ -22,7 +22,7 @@ describe("01 - Health, Auth, Rate Limit, PolicyGate, Golden Vectors & Schema", (
     expect(res.status).toBe(200);
     const data = (await res.json()) as any;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe("5.5.5");
+    expect(data.version).toBe("5.6.0-hardening");
     expect(data.capabilities.artifact_storage_mode).toBe("phase0_do");
     expect(data.capabilities.memory_search_mode).toBe("fts5");
     expect(data.capabilities.vectorize_index_ready).toBe(false);

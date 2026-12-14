@@ -55,20 +55,25 @@ export async function sha256Hex(input: string | ArrayBuffer | Uint8Array): Promi
 
 export async function canonicalContextHash(input: {
   project_id: string;
+  run_id?: string | null;
   target_role: string;
   objective: string;
   context?: unknown;
   acceptance?: unknown;
   constraints?: unknown;
 }): Promise<string> {
-  const canonical = canonicalJsonStringify({
+  const payload: Record<string, unknown> = {
     project_id: input.project_id,
     target_role: input.target_role,
     objective: input.objective,
     context: input.context ?? {},
     acceptance: input.acceptance ?? [],
     constraints: input.constraints ?? [],
-  });
+  };
+  if (input.run_id) {
+    payload.run_id = input.run_id;
+  }
+  const canonical = canonicalJsonStringify(payload);
   return sha256Hex(canonical);
 }
 

@@ -20,6 +20,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -35,8 +36,25 @@ USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
+HELPER_VERSION = "5.6.0"
 REDACTED = "[REDACTED_IN_CHECKPOINT]"
 CONNECTOR_AUTH_MARKER = "__MUSEHUB_CUSTOM_CONNECTOR__"
+
+
+def get_self_sha256() -> str:
+    h = hashlib.sha256()
+    with open(Path(__file__).resolve(), "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def lease_still_mine(t_resp: Dict[str, Any], lease: Dict[str, Any], node_id: str) -> bool:
+    return (
+        t_resp.get("status") in ("accepted", "running")
+        and t_resp.get("assigned_node_id") == node_id
+        and t_resp.get("fencing_token") == lease.get("fencing_token")
+    )
 
 
 class CorruptCheckpointError(RuntimeError):
@@ -278,6 +296,57 @@ def http_json(
         parsed = {"value": parsed}
     return status, parsed
 
+def _quarantine_pending(
+    store: CheckpointStore,
+    pending: Dict[str, Any],
+    task_id: str,
+    status_label: str,
+    detail: Any,
+) -> None:
+    dead_dir = store.state_dir / "dead_submissions"
+    dead_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dead_dir, 0o700)
+    except OSError:
+        pass
+    ts = int(time.time() * 1000)
+    safe_task = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in str(task_id))
+    q_path = dead_dir / f"{ts}_{safe_task}_{status_label}.json"
+    record = {
+        "quarantined_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "status": status_label,
+        "detail": detail,
+        "pending_submission": pending,
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=str(dead_dir), prefix=f".{q_path.name}.tmp.")
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, q_path)
+        os.chmod(q_path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    sys.stderr.write(
+        json.dumps(
+            {
+                "warning": "pending_submission_quarantined",
+                "task_id": task_id,
+                "status": status_label,
+                "quarantine_file": str(q_path),
+            }
+        )
+        + "\n"
+    )
+    store.write_atomic({})
+
+
 def reconcile_pending(
     store: CheckpointStore, api_url: str, node_key: str
 ) -> Dict[str, Any]:
@@ -294,12 +363,60 @@ def reconcile_pending(
         raise CorruptCheckpointError("pending_submission in checkpoint is malformed")
 
     endpoint = f"{api_url}/v1/tasks/{task_id}/{sub_type}"
-    status, resp = http_json(
-        "POST", endpoint, node_key=node_key, body=payload, lease_token=lease_token
-    )
-    if status in (200, 409):
+    status: Optional[int] = None
+    resp: Dict[str, Any] = {}
+    net_err: Optional[Exception] = None
+    try:
+        status, resp = http_json(
+            "POST", endpoint, node_key=node_key, body=payload, lease_token=lease_token
+        )
+    except Exception as exc:
+        net_err = exc
+
+    if status is not None and 200 <= status < 300:
         store.write_atomic({})
         return {}
+
+    # Permanent 4xx (except 408 timeout and 429 rate limit) or 409 conflict -> quarantine & unblock
+    if status is not None and (status == 409 or (400 <= status < 500 and status not in (408, 429))):
+        _quarantine_pending(store, pending, task_id, str(status), resp)
+        return {}
+
+    # Transient failure (408, 429, 5xx, or network error)
+    now_ts = time.time()
+    retry_count = int(pending.get("retry_count", 0)) + 1
+    first_failed_at = float(pending.get("first_failed_at") or now_ts)
+    status_label = str(status) if status is not None else type(net_err).__name__
+
+    if retry_count >= 5 or (now_ts - first_failed_at) > 900.0:
+        _quarantine_pending(
+            store,
+            pending,
+            task_id,
+            status_label,
+            resp if status is not None else str(net_err),
+        )
+        return {}
+
+    updated_pending = dict(pending)
+    updated_pending["retry_count"] = retry_count
+    updated_pending["first_failed_at"] = first_failed_at
+    updated_state = dict(state)
+    updated_state["pending_submission"] = updated_pending
+    store.write_atomic(updated_state)
+
+    retry_after = resp.get("retry_after") if isinstance(resp, dict) else None
+    if isinstance(retry_after, (int, float)) and retry_after > 0:
+        delay = float(retry_after)
+    else:
+        delay = random.uniform(0.0, 20.0)
+    if delay > 0:
+        time.sleep(delay)
+
+    if net_err is not None:
+        raise RuntimeError(
+            f"Failed to reconcile pending_submission ({sub_type} {task_id}): {net_err}"
+        ) from net_err
     raise RuntimeError(
         f"Failed to reconcile pending_submission ({sub_type} {task_id}): HTTP {status}"
     )
@@ -308,6 +425,7 @@ def reconcile_pending(
 def cmd_claim(args: argparse.Namespace) -> int:
     api_url, node_id, node_key, state_dir = get_config()
     store = CheckpointStore(state_dir, node_id)
+    store_closed = False
     try:
         state = reconcile_pending(store, api_url, node_key)
         active_lease = state.get("active_lease")
@@ -321,8 +439,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                     "GET", f"{api_url}/v1/tasks/{lease_task_id}", node_key=node_key
                 )
                 if t_status == 404 or (
-                    t_status == 200
-                    and t_resp.get("status") in ("cancelled", "superseded", "completed", "approved", "failed")
+                    t_status == 200 and not lease_still_mine(t_resp, active_lease, node_id)
                 ):
                     store.write_atomic({})
                     state = {}
@@ -355,6 +472,9 @@ def cmd_claim(args: argparse.Namespace) -> int:
             }
         }
         store.write_atomic(new_state)
+        store.close()
+        store_closed = True
+
         redacted_json = json.dumps(redact_for_stdout(resp), ensure_ascii=False)
         on_task_cmd = getattr(args, "on_task_cmd", None)
         if on_task_cmd:
@@ -368,7 +488,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(redacted_json)
         return 0
     finally:
-        store.close()
+        if not store_closed:
+            store.close()
 
 
 def _parse_skills_env() -> Optional[list]:
@@ -384,7 +505,10 @@ def _parse_skills_env() -> Optional[list]:
 
 def cmd_node_heartbeat(args: argparse.Namespace) -> int:
     api_url, node_id, node_key, _ = get_config()
-    body: Dict[str, Any] = {}
+    body: Dict[str, Any] = {
+        "helper_version": HELPER_VERSION,
+        "helper_sha256": get_self_sha256(),
+    }
     if getattr(args, "quota_state", None):
         body["quota_state"] = args.quota_state
     skills = _parse_skills_env()

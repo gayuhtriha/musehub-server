@@ -139,7 +139,7 @@ describe("05 - Dynamic Nodes, Flexible Roles, Migration & Disabled Guard", () =>
     const mem = (await p.json()) as any;
     const prom = await api(`/v1/memory/${mem.memory_id}/promote`, {
       method: "POST",
-      key: plannerKey,
+      key: operatorKey,
       body: {},
     });
     expect(prom.status).toBe(422);

@@ -310,8 +310,18 @@ function requireAuth(mode: "operator" | "node" | "any") {
 app.get("/v1/health", (c) => {
   return c.json({
     ok: true,
-    version: "5.5.5",
+    version: "5.6.0-hardening",
     capabilities: getCapabilities(c.env),
+  });
+});
+
+// Build identity & provenance (public)
+app.get("/v1/version", (c) => {
+  return c.json({
+    version: "5.6.0-hardening",
+    git_commit: c.env.GIT_COMMIT ?? "local-dev",
+    build_id: c.env.BUILD_ID ?? "local-build",
+    compatibility_date: c.env.COMPATIBILITY_DATE ?? "2024-11-18",
   });
 });
 
@@ -526,16 +536,22 @@ app.post("/v1/tasks/:taskId/complete", requireAuth("node"), async (c) => {
     return c.json({ error: "MISSING_LEASE_TOKEN" }, 400);
   }
 
+  const resultJson = JSON.stringify(parsed.data.result);
+  const secretHit = inspectPayloadForSecrets({ result: resultJson });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field ?? "result" }, 422);
+  }
+
   const [leaseTokenHash, resultHash] = await Promise.all([
     sha256Hex(leaseToken),
     canonicalResultHash(parsed.data.result),
   ]);
-  const resultJson = JSON.stringify(parsed.data.result);
   const taskId = (c.req.param("taskId") ?? "");
 
   const res = await getControlPlaneStub(c.env).completeTask(
     taskId,
     principal.nodeId,
+    principal.role,
     parsed.data.fencing_token,
     leaseTokenHash,
     parsed.data.actual_token_used,
@@ -556,6 +572,11 @@ app.post("/v1/tasks/:taskId/fail", requireAuth("node"), async (c) => {
   const leaseToken = extractLeaseToken(c, parsed.data.lease_token);
   if (!leaseToken) {
     return c.json({ error: "MISSING_LEASE_TOKEN" }, 400);
+  }
+
+  const secretHit = inspectPayloadForSecrets({ reason: parsed.data.reason });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field ?? "reason" }, 422);
   }
 
   const leaseTokenHash = await sha256Hex(leaseToken);
@@ -633,12 +654,17 @@ app.post("/v1/artifacts", requireAuth("any"), async (c) => {
     }
   }
 
+  const leaseToken = extractLeaseToken(c);
+  const leaseTokenHash = leaseToken ? await sha256Hex(leaseToken) : null;
   const stub = getControlPlaneStub(c.env);
   const elig = await stub.checkArtifactUploadEligibility(
     principal,
     parsed.data.project_id,
     parsed.data.task_id,
-    decodedBytes.byteLength
+    decodedBytes.byteLength,
+    undefined,
+    parsed.data.run_id ?? null,
+    leaseTokenHash
   );
   if (!elig.ok) {
     return c.json({ error: elig.error ?? "UPLOAD_NOT_ELIGIBLE" }, (elig.status ?? 403) as 403);
@@ -797,6 +823,7 @@ app.get("/v1/approvals", requireAuth("operator"), async (c) => {
 });
 
 app.get("/v1/tasks", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
   const cursor = c.req.query("cursor") ?? null;
   const limit = Number(c.req.query("limit") ?? "20");
   const projectId = c.req.query("project_id") ?? null;
@@ -804,14 +831,15 @@ app.get("/v1/tasks", requireAuth("any"), async (c) => {
   const runId = c.req.query("run_id") ?? null;
   const missionId = c.req.query("mission_id") ?? null;
   const includeTerminal = c.req.query("include_terminal") === "true";
-  const res = await getControlPlaneStub(c.env).listTasks(cursor, limit, projectId, status, runId, missionId, includeTerminal);
+  const res = await getControlPlaneStub(c.env).listTasks(principal, cursor, limit, projectId, status, runId, missionId, includeTerminal);
   return c.json(res.body, res.status as 200);
 });
 
 app.post("/v1/tasks/batch-status", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
   const parsed = parseJsonBody(c, BatchTaskStatusSchema);
   if (!parsed.ok) return parsed.response;
-  const res = await getControlPlaneStub(c.env).batchTaskStatus(parsed.data);
+  const res = await getControlPlaneStub(c.env).batchTaskStatus(principal, parsed.data);
   return c.json(res.body, res.status as 200);
 });
 
@@ -996,8 +1024,10 @@ app.post("/v1/artifacts/upload-url", requireAuth("any"), async (c) => {
   const secret = c.env.MUSEHUB_ARTIFACT_SIGNING_SECRET;
   if (!secret) return c.json({ error: "SIGNING_SECRET_NOT_CONFIGURED" }, 500);
 
+  const leaseToken = extractLeaseToken(c);
+  const leaseTokenHash = leaseToken ? await sha256Hex(leaseToken) : null;
   const stub = getControlPlaneStub(c.env);
-  const res = await stub.initArtifactUploadUrl(principal, parsed.data);
+  const res = await stub.initArtifactUploadUrl(principal, parsed.data, leaseTokenHash);
   if (res.status >= 400) return c.json(res.body, res.status as 400);
 
   const ttlSecs = 900;

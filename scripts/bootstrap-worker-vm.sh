@@ -176,7 +176,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 # 1. Node liveness heartbeat (every minute)
 * * * * * ${RUN_AS} /bin/bash -c 'set -a && source ${ENV_FILE} && set +a && ${HELPER_DST} node-heartbeat >/dev/null 2>&1'
 # 2. Task queue polling + runner invocation (silent exit 0 on HTTP 204 / 409 node_busy / 429)
-* * * * * ${RUN_AS} /bin/bash -c 'set -a && source ${ENV_FILE} && set +a && ${HELPER_DST} claim --on-task-cmd "'"${ESCAPED_CLAIM_CMD}"'"'
+* * * * * ${RUN_AS} /bin/bash -c 'set -a && source ${ENV_FILE} && set +a && flock -n /var/lock/musehub-claim.lock ${HELPER_DST} claim --on-task-cmd "'"${ESCAPED_CLAIM_CMD}"'"'
 CRON_EOF
 fi
 chmod 0644 "$CRON_FILE"
