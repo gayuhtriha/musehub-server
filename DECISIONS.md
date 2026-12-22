@@ -27,20 +27,22 @@ Catatan keputusan arsitektur yang mengikat pengembangan `musehub-server`. Peruba
 - **Keputusan:**
   - Memensiunkan permanen daemon `nohup` dan melarang `Scheduled Task`/`Goal` polling 5 menitan.
   - Menetapkan **Tiket #0** (uji `hooks.add` 90–120 menit pada `CTR-05`) sebagai gerbang wajib sebelum mengubah mekanisme *wake/claim* di backend:
-    - **Jalur A (jika lulus 0% delta kuota saat idle):** Gunakan 1 skrip Bash `hooks.add` menembak endpoint wake-only ringan (`GET /v1/wake/:role`).
+    - **Jalur A (jika lulus 0% delta kuota saat idle):** Gunakan 1 skrip Bash `hooks.add` menembak endpoint wake-only ringan (`GET /v1/wake/:node_id`).
     - **Jalur B (jika hook ikut tidur saat VM hibernate):** Gunakan `cron.add` super-jarang (jam kerja) atau *manual wake* dengan protokol server yang sama.
+- **Pembaruan 23 Desember 2026 (vonis Tiket #0, ADR-005 Rev 1):** Hasil uji `hooks.add` pada `CTR-05` bersifat belah. Hook lulus kuota (0% wake saat idle) tetapi intervalnya tidak stabil, dengan jeda sampai sekitar 82 menit saat VM idle. Keputusan akhir adalah **Jalur B + Hybrid Network terbatas**: hook turun menjadi probe silent opsional, Muse Network menjadi bel pintu cepat, dan manual wake plus Cloudflare Cron Trigger menjadi cadangan dan pengawas 24/7.
 - **Konsekuensi:** Server wajib melacak `wake_mode` (`hook` | `cron` | `manual`) dan `last_inbox_poll_at`, bukan asumsi kaku `last_seen_at <= 15 menit`.
 
 ---
 
-## ADR-003: Tolak Muse Network untuk Koordinasi Internal `CTR-01..05`
+## ADR-003 Rev 1: Muse Network Terbatas sebagai Bel Pintu (Hybrid)
 - **Tanggal:** 22 Desember 2026
-- **Status:** Accepted
-- **Konteks:** Meta meluncurkan Muse Network & Shared Spaces pada 21 Desember 2026. Dilakukan evaluasi apakah Muse Network dapat menggantikan `musehub-server`.
+- **Status:** Accepted (Rev 1, 23 Desember 2026)
+- **Konteks:** Meta meluncurkan Muse Network & Shared Spaces pada 21 Desember 2026. Dilakukan evaluasi apakah Muse Network dapat menggantikan `musehub-server`. Vonis Tiket #0 (ADR-002) menunjukkan hook native tidak cukup stabil sebagai bel pintu tunggal.
 - **Keputusan:**
-  - **Tidak memakai Muse Network** untuk koordinasi internal `CTR-01..05`.
+  - Muse Network diizinkan sebagai **bel pintu dan koordinasi opsional** hanya pada pasangan sah `CTR-01 <-> CTR-02`.
+  - Muse Network **bukan ledger**, **bukan syarat wajib 5 node**, dan **tidak menggantikan** `node_messages` v1.
   - `musehub-server` tetap menjadi *control plane* tunggal dan sumber kebenaran otoritatif.
-  - Muse Network bersifat opsional hanya untuk komunikasi dengan manusia nyata (klien/developer), dan Shared Spaces hanya untuk papan non-sensitif (bukan ledger atau approval otoritatif).
+  - Shared Spaces hanya untuk papan non-sensitif (bukan ledger atau approval otoritatif).
 - **Alasan:** Koneksi Muse Network mewajibkan pertemanan Facebook atau saling mengikuti Instagram dua arah (rapuh untuk 5 akun headless satu operator), belum menyediakan API/Webhook/SDK developer, dan mekanisme reviewer-nya berbasis model (*models checking models*), bukan *hard enforcement* (tidak menjamin *idempotency*, isolasi proyek, atau audit di luar VM).
 
 ---
@@ -50,25 +52,32 @@ Catatan keputusan arsitektur yang mengikat pengembangan `musehub-server`. Peruba
 - **Status:** Accepted (Implementasi: Tiket #2)
 - **Konteks:** Pola lama baru satu arah (`CTR-01` membuat task -> pekerja membalas hasil). Pekerja perlu mengirim progres, bertanya, atau meminta persetujuan ke `CTR-01` tanpa menunggu task baru, namun tetap bebas dari *ping-pong loop* LLM yang membakar kuota.
 - **Keputusan:** Merancang protokol sebagai **Structured Mailbox State Machine** di dalam tabel `node_messages` (SQLite `ControlPlaneDO`), bukan obrolan bebas dan bukan broker terpisah:
-  - **Kolom inti:** `id`, `thread_id`, `project_id`, `workstream_id`, `mission_id`, `task_id`, `seq` (monotonik per thread), `from_role`, `to_role`, `kind`, `idempotency_key` (`UNIQUE` per thread), `summary` (<= 500 karakter), `payload_json`, `sha256`, `state` (`pending` | `delivered` | `acked` | `revoked`), `created_at`, `acked_at`, `revoked_at`.
+  - **Kolom inti:** `id`, `thread_id`, `project_id`, `workstream_id`, `mission_id`, `task_id`, `seq` (monotonik per thread), `from_role`, `to_node`, `kind`, `idempotency_key` (`UNIQUE` per thread), `summary` (<= 500 karakter), `payload_json`, `sha256`, `state` (`pending` | `delivered` | `acked` | `revoked`), `created_at`, `acked_at`, `revoked_at`.
   - **Batas payload:** `payload_json <= 4 KB` (tolak `413 Payload Too Large` bila lewat). Artefak besar wajib disimpan di R2 dan dirujuk lewat `artifact_refs` + `sha256`.
   - **Enum `kind` tertutup (7 nilai):** `ASSIGN`, `PROGRESS`, `APPROVAL_REQ`, `QUESTION`, `DECISION`, `HANDOFF_DONE`, `FAILED`.
   - **Selective Wake:** `PROGRESS` dicatat diam-diam tanpa menaikkan `wake_epoch` penerima (**0 token bangun**). `ASSIGN`, `APPROVAL_REQ`, `QUESTION`, `DECISION`, `HANDOFF_DONE`, dan `FAILED` menaikkan `wake_epoch` yang menumpang di `GET /v1/wake/:role` (mendukung `ETag`/`304`).
-  - **Retensi & Keamanan:** Pesan `pending` **tidak hangus otomatis dalam 24 jam** (bertahan sampai `acked`/`revoked` agar tidak hilang saat node *cooldown*; SLA macet dipantau oleh Cron Trigger). TTL pembersihan (7–14 hari) hanya berlaku untuk pesan `acked`. Validasi memakai JSON Schema ketat + regex *secret scrubber* deterministik (tanpa LLM reviewer).
+  - **Retensi & Keamanan:** Pesan `pending` **tidak hangus dalam 30 menit** dan tidak hangus otomatis dalam 24 jam (bertahan sampai `acked`/`revoked` agar tidak hilang saat node *cooldown*; eskalasi SLA lewat `alarm()` atau Cron Trigger). TTL pembersihan (7–14 hari) hanya berlaku untuk pesan `acked`. Validasi memakai skema ketat deterministik (tanpa LLM reviewer). Deteksi secret pada `node_messages` atau `memory` **ditolak keras dengan HTTP `400`/`422`**; dilarang men-scrub diam-diam lalu menyimpan.
+  - **Indeks & Wake:** Indeks inbox dan `wake_epochs` per **`node_id` (`to_node`)**, bukan per `role`. Event `wake_attempt` mencatat `wake_mode` dan `origin_surface`.
+  - **Sumber Approval Tunggal:** Kebenaran approval satu pintu di `node_messages`. Jalur lain tidak boleh menerbitkan keputusan approval yang bersaing.
+  - **Claim Strict:** Claim wajib membawa `{task_id, expected_context_hash}`. Mismatch `context_hash` membalas **`409 CONTEXT_HASH_MISMATCH`**, seragam dengan `409 STALE_FENCING_OR_LEASE`, tanpa mengirim brief dan tanpa menerbitkan lease.
   - **Anti-Loop:** Batas keras `max_auto_turns = 3` per siklus pertanyaan/approval; melewati batas wajib eskalasi ke manusia (`GAYUH`).
   - **Isolasi:** Verifikasi ketat `project_id + workstream_id` (*fail-closed*), tolak parameter filter tak dikenal dengan `400`.
 
 ---
 
-## ADR-005: Tata Kelola `CTR-01` Space Dev & Isolasi Ruang
+## ADR-005 Rev 1: Principal Engineering Runner `CTR-02` Space Dev & Isolasi Ruang
 - **Tanggal:** 22 Desember 2026
-- **Status:** Accepted
-- **Konteks:** Melibatkan `CTR-01` sebagai *Engineering Runner* mempercepat perbaikan bug nyata yang dialaminya sendiri, namun membuka risiko *confused deputy* (prompt injection dari konten publik di Main Chat) dan kanibalisasi kuota Manajer.
+- **Status:** Accepted (Rev 1, 23 Desember 2026)
+- **Konteks:** Melibatkan satu akun sebagai *Engineering Runner* mempercepat perbaikan bug nyata, namun membuka risiko *confused deputy* (prompt injection dari konten publik di Main Chat) dan kanibalisasi kuota Manajer. Peran runner dialihkan dari `CTR-01` ke `CTR-02` agar Manajer Klaster tidak menilai karyanya sendiri.
 - **Keputusan:**
-  - Memisahkan secara keras **Main Chat / Side Chat non-Dev** (dilarang aksi tulis GitHub/Cloudflare) dari **Space Dev** (`Side Dev Only`).
+  - `CTR-02` (Side Chat Space Dev) adalah **Principal Engineering Runner** untuk `gayuhtriha/musehub-server`: pengembangan kode, pengujian staging, dan live debugging baca-saja.
+  - `CTR-01` kembali fokus sebagai **Manajer Klaster dan penguji black-box E2E**, bukan penulis patch yang ia audit.
+  - Label `CTR-02` dua lapis eksplisit: routing server tetap `research`, label Swarm `"Teknis & Spaces"`, nama tampilan `Muse`.
+  - Memisahkan secara keras **Main Chat / Connection Chat / Side Chat non-Dev** (dilarang aksi tulis GitHub/Cloudflare) dari **Side Chat Space Dev `CTR-02`** (`Side Dev Only`).
   - Mengunci akses di level platform: GitHub *Branch Protection* pada `main` (PR-only, 1 repo `musehub-server`) dan Cloudflare *Scoped Token* khusus `staging + monitoring` via Secure Vault.
   - Merge ke `main`, deploy produksi, perubahan secret, dan penghapusan resource tetap eksklusif di tangan GAYUH melalui WSL.
-  - Menerapkan rem kuota coding pada batas sisa kuota mingguan `< 40%`.
+  - Menerapkan rem kuota coding `CTR-02` pada batas sisa kuota mingguan `< 40%`.
+  - Dilarang `wrangler deploy` apa pun, termasuk `--env staging`, sebelum PR Tiket #0.5 di-merge dan GAYUH mengonfirmasi bucket R2 `musehub-artifacts-staging` serta secret staging siap. Produksi, `wrangler secret put`, migrasi destruktif DO, dan penghapusan resource tetap eksklusif GAYUH via WSL2.
 
 ---
 
