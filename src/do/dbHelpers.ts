@@ -44,6 +44,17 @@ export function bumpWakeEpochSync(sql: SqlStorage, role: string, nowIso: string)
   );
 }
 
+export function bumpNodeWakeEpochSync(sql: SqlStorage, nodeId: string, messageId: string | null, kind: string | null, nowIso: string): void {
+  sql.exec(
+    `INSERT INTO node_wake_epochs (node_id, epoch, last_message_id, last_kind, updated_at) VALUES (?, 1, ?, ?, ?)
+     ON CONFLICT(node_id) DO UPDATE SET epoch = epoch + 1, last_message_id = excluded.last_message_id, last_kind = excluded.last_kind, updated_at = excluded.updated_at`,
+    nodeId,
+    messageId,
+    kind,
+    nowIso
+  );
+}
+
 export function insertTaskEventSync(
   sql: SqlStorage,
   params: {

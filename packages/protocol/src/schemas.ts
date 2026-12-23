@@ -6,11 +6,15 @@ import {
   MEMORY_SCOPES,
   MEMORY_TYPES,
   NODE_ID_REGEX,
+  NODE_MESSAGE_KINDS,
+  NODE_MESSAGE_STATES,
+  NODE_DECISION_VALUES,
   PROPOSAL_TYPES,
   QA_DECISIONS,
   ROLE_SLUG_REGEX,
   SIDE_EFFECT_RISKS,
   WORKLOAD_MODES,
+  WAKE_MODES,
 } from "./enums.js";
 
 export const IdSlug = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/, "Must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$");
@@ -346,3 +350,78 @@ export const NodeHeartbeatSchema = z.object({
 export const SeedMvpSchema = z.object({
   project_token_budget: z.number().int().min(0).max(100_000_000).optional(),
 }).strict();
+
+const NodeMailboxId = z.string().regex(/^(@operator|[A-Za-z0-9_-]{2,32})$/, "to_node must be @operator or a node id");
+
+export const SendNodeMessageSchema = z
+  .object({
+    project_id: z.string().min(1).max(128),
+    workstream_id: z.string().min(1).max(128).optional(),
+    to_node: NodeMailboxId.optional(),
+    kind: z.enum(NODE_MESSAGE_KINDS),
+    thread_id: IdSlug.optional(),
+    reply_to_id: IdSlug.optional(),
+    mission_id: z.string().min(1).max(128).nullable().optional(),
+    task_id: z.string().min(1).max(128).nullable().optional(),
+    idempotency_key: IdSlug,
+    summary: z.string().min(1).max(500),
+    payload: z.record(z.unknown()).optional().default({}),
+    artifact_refs: z
+      .array(
+        z
+          .object({
+            artifact_id: z.string().min(1).max(128),
+            sha256: z.string().regex(/^[a-fA-F0-9]{64}$/, "sha256 must be 64 hex chars"),
+          })
+          .strict()
+      )
+      .max(10)
+      .optional()
+      .default([]),
+  })
+  .strict()
+  .superRefine((d, ctx) => {
+    if (d.kind === "DECISION") {
+      if (!d.reply_to_id) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reply_to_id"], message: "reply_to_id wajib untuk DECISION" });
+      }
+      const dec = (d.payload as Record<string, unknown>).decision;
+      if (typeof dec !== "string" || !(NODE_DECISION_VALUES as readonly string[]).includes(dec)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["payload", "decision"], message: "payload.decision wajib: approve | reject | answer" });
+      }
+    } else if (!d.to_node) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["to_node"], message: "to_node wajib" });
+    }
+  });
+export type SendNodeMessageInput = z.infer<typeof SendNodeMessageSchema>;
+
+export const AckNodeMessageSchema = z.object({}).strict();
+
+export const RevokeNodeMessageSchema = z
+  .object({ reason: z.string().min(1).max(500) })
+  .strict();
+
+export const NodeInboxQuerySchema = z
+  .object({
+    state: z.enum(NODE_MESSAGE_STATES).optional(),
+    kind: z.enum(NODE_MESSAGE_KINDS).optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+    cursor: z.string().min(1).max(256).optional(),
+    node_id: NodeMailboxId.optional(),
+  })
+  .strict();
+
+export const WakeProbeQuerySchema = z
+  .object({
+    wake_mode: z.enum(WAKE_MODES).optional(),
+    origin_surface: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,31}$/).optional(),
+    scope: z.enum(["node", "role"]).optional(),
+  })
+  .strict();
+
+export const ClaimTaskSchema = z
+  .object({
+    task_id: z.string().min(1).max(128),
+    expected_context_hash: z.string().regex(/^[a-fA-F0-9]{64}$/, "expected_context_hash must be 64 hex chars"),
+  })
+  .strict();

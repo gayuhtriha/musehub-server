@@ -158,3 +158,28 @@ export const MEMORY_FEEDBACK_OUTCOMES = [
   "caused_error",
 ] as const;
 export type MemoryFeedbackOutcome = (typeof MEMORY_FEEDBACK_OUTCOMES)[number];
+
+export const NODE_MESSAGE_KINDS = [
+  "PROGRESS",
+  "ASSIGN",
+  "APPROVAL_REQ",
+  "QUESTION",
+  "DECISION",
+  "HANDOFF_DONE",
+  "FAILED",
+] as const;
+export type NodeMessageKind = (typeof NODE_MESSAGE_KINDS)[number];
+
+export const NODE_MESSAGE_STATES = ["pending", "acked", "revoked"] as const;
+export type NodeMessageState = (typeof NODE_MESSAGE_STATES)[number];
+
+export const NODE_DECISION_VALUES = ["approve", "reject", "answer"] as const;
+export type NodeDecisionValue = (typeof NODE_DECISION_VALUES)[number];
+
+export const WAKE_MODES = ["hook", "cron", "manual"] as const;
+export type WakeMode = (typeof WAKE_MODES)[number];
+
+export const OPERATOR_MAILBOX = "@operator";
+export const NODE_MESSAGE_MAX_PAYLOAD_BYTES = 4096;
+export const NODE_MESSAGE_MAX_AUTO_TURNS = 3;
+export const NODE_MESSAGE_ACKED_TTL_SECS = 14 * 86400;
