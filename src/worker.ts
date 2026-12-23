@@ -30,8 +30,16 @@ import {
   UpdateClusterWorkloadSchema,
   UpdateInputExtractionSchema,
   UpdateNodeSchema,
+  AckNodeMessageSchema,
+  NodeInboxQuerySchema,
+  RevokeNodeMessageSchema,
+  SendNodeMessageSchema,
+  WakeProbeQuerySchema,
+  ClaimTaskSchema,
+  NODE_MESSAGE_MAX_PAYLOAD_BYTES,
   canonicalContextHash,
   canonicalResultHash,
+  guardSecretFields,
   inspectPayloadForSecrets,
   sha256Hex,
   signArtifactHmac,
@@ -464,17 +472,96 @@ app.get("/v1/admin/export", requireAuth("operator"), async (c) => {
   return c.json(snapshot, 200);
 });
 
-// Wake epoch polling with ETag
-app.get("/v1/wake/:role", requireAuth("any"), async (c) => {
-  const role = (c.req.param("role") ?? "");
-  const wake = await getControlPlaneStub(c.env).getWakeEpoch(role);
-  const etag = `"wake-${role}-${wake.epoch}"`;
-  const ifNoneMatch = c.req.header("if-none-match");
-  if (ifNoneMatch && ifNoneMatch === etag) {
-    return c.body(null, 304, { ETag: etag });
+// Wake epoch polling with ETag (node, @operator, or legacy role mode)
+app.get("/v1/wake/:id", requireAuth("any"), async (c) => {
+  const id = c.req.param("id") ?? "";
+  const parsed = WakeProbeQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) {
+    return c.json({ error: "VALIDATION_ERROR", details: parsed.error.flatten() }, 400);
   }
-  c.header("ETag", etag);
-  return c.json({ role, epoch: wake.epoch, updated_at: wake.updated_at }, 200);
+  const principal = c.get("principal");
+  const res = await getControlPlaneStub(c.env).getWake(
+    principal,
+    id,
+    parsed.data,
+    c.req.header("if-none-match") ?? null
+  );
+  if (res.status === 304) {
+    return c.body(null, 304, res.headers ?? {});
+  }
+  if (res.headers) {
+    for (const [key, value] of Object.entries(res.headers)) {
+      c.header(key, value);
+    }
+  }
+  return c.json(res.body, res.status as 200);
+});
+
+// Node messages mailbox
+app.post("/v1/node-messages", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, SendNodeMessageSchema, false);
+  if (!parsed.ok) return parsed.response;
+
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(parsed.data.payload ?? {})).byteLength;
+  if (payloadBytes > NODE_MESSAGE_MAX_PAYLOAD_BYTES) {
+    return c.json(
+      { error: "PAYLOAD_TOO_LARGE", max_bytes: NODE_MESSAGE_MAX_PAYLOAD_BYTES, field: "payload" },
+      413
+    );
+  }
+
+  const secretHit = guardSecretFields({
+    summary: parsed.data.summary,
+    payload: parsed.data.payload,
+    idempotency_key: parsed.data.idempotency_key,
+    artifact_refs: parsed.data.artifact_refs,
+    workstream_id: parsed.data.workstream_id,
+  });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
+
+  const res = await getControlPlaneStub(c.env).sendNodeMessage(principal, parsed.data);
+  return c.json(res.body, res.status as 201);
+});
+
+app.get("/v1/node-messages/inbox", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = NodeInboxQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) {
+    return c.json({ error: "VALIDATION_ERROR", details: parsed.error.flatten() }, 400);
+  }
+  const res = await getControlPlaneStub(c.env).getNodeInbox(principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/node-messages/:messageId/ack", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, AckNodeMessageSchema, true);
+  if (!parsed.ok) return parsed.response;
+  const messageId = c.req.param("messageId") ?? "";
+  const res = await getControlPlaneStub(c.env).ackNodeMessage(principal, messageId);
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/v1/node-messages/:messageId/revoke", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const parsed = parseJsonBody(c, RevokeNodeMessageSchema, false);
+  if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({ reason: parsed.data.reason });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
+
+  const messageId = c.req.param("messageId") ?? "";
+  const res = await getControlPlaneStub(c.env).revokeNodeMessage(
+    principal,
+    messageId,
+    parsed.data.reason
+  );
+  return c.json(res.body, res.status as 200);
 });
 
 // Create task (Operator or planner node)
@@ -544,7 +631,15 @@ app.post("/v1/nodes/:nodeId/claim", requireAuth("node"), async (c) => {
     return c.json({ error: "NODE_ID_MISMATCH" }, 403);
   }
 
-  const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role);
+  const raw = (c.get("rawBody") ?? "").trim();
+  let strict: { task_id: string; expected_context_hash: string } | undefined;
+  if (raw !== "" && raw !== "null" && raw !== "{}") {
+    const parsed = parseJsonBody(c, ClaimTaskSchema, false);
+    if (!parsed.ok) return parsed.response;
+    strict = parsed.data;
+  }
+
+  const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role, strict);
   if (res.status === 204) {
     return new Response(null, { status: 204, headers: res.headers });
   }
@@ -657,6 +752,11 @@ app.post("/v1/approvals/:approvalId/decide", requireAuth("operator"), async (c) 
 
   const parsed = parseJsonBody(c, DecideApprovalSchema);
   if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({ note: parsed.data.note });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
 
   const approvalId = (c.req.param("approvalId") ?? "");
   const res = await getControlPlaneStub(c.env).decideApproval(
@@ -966,6 +1066,16 @@ app.post("/v1/memory/propose", requireAuth("any"), async (c) => {
     );
   }
 
+  const strictSecretHit = guardSecretFields({
+    title: parsed.data.title,
+    summary_compact: parsed.data.summary_compact,
+    content: parsed.data.content,
+    workstream: parsed.data.workstream,
+  });
+  if (!strictSecretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: strictSecretHit.field }, 422);
+  }
+
   const contentHash = await sha256Hex(parsed.data.content.trim());
   const res = await getControlPlaneStub(c.env).proposeMemory(
     principal,
@@ -994,6 +1104,11 @@ app.post("/v1/memory/:memoryId/supersede", requireAuth("any"), async (c) => {
   const parsed = parseJsonBody(c, MemorySupersedeSchema);
   if (!parsed.ok) return parsed.response;
 
+  const secretHit = guardSecretFields({ reason: parsed.data.reason });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
+
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).supersedeMemory(
     memoryId,
@@ -1020,6 +1135,11 @@ app.post("/v1/memory/:memoryId/feedback", requireAuth("any"), async (c) => {
   const principal = c.get("principal");
   const parsed = parseJsonBody(c, MemoryFeedbackSchema);
   if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({ note: parsed.data.note });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
 
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).feedbackMemory(
