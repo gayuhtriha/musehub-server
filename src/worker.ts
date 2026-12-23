@@ -24,6 +24,7 @@ import {
   MemorySearchSchema,
   MemorySupersedeSchema,
   QaReviewTaskSchema,
+  SeedMvpSchema,
   QaVerifyProposalSchema,
   RotateNodeKeySchema,
   UpdateClusterWorkloadSchema,
@@ -108,6 +109,35 @@ function recordAuthFailure(keys: string[]): void {
 
 export function clearRateLimitBucketsForTest(): void {
   failedAuthBuckets.clear();
+  seedFailureBuckets.clear();
+}
+
+// Rate limit khusus kegagalan bootstrap seed-mvp (per IP, jendela 60 detik).
+const SEED_RATE_LIMIT_MAX_FAILURES = 10;
+const seedFailureBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkSeedRateLimit(ip: string): { limited: boolean; retryAfterSecs: number } {
+  const entry = seedFailureBuckets.get(ip);
+  if (!entry) return { limited: false, retryAfterSecs: 0 };
+  const now = Date.now();
+  if (now >= entry.resetAt) {
+    seedFailureBuckets.delete(ip);
+    return { limited: false, retryAfterSecs: 0 };
+  }
+  if (entry.count >= SEED_RATE_LIMIT_MAX_FAILURES) {
+    return { limited: true, retryAfterSecs: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { limited: false, retryAfterSecs: 0 };
+}
+
+function recordSeedFailure(ip: string): void {
+  const now = Date.now();
+  const existing = seedFailureBuckets.get(ip);
+  if (!existing || now >= existing.resetAt) {
+    seedFailureBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+  } else {
+    existing.count += 1;
+  }
 }
 
 function getClientIp(c: Context<{ Bindings: Env; Variables: AppVariables }>): string {
@@ -182,7 +212,9 @@ type AppVariables = {
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 app.onError((err, c) => {
-  return c.json({ error: "INTERNAL_ERROR", detail: err instanceof Error ? err.message : String(err) }, 500);
+  // Detail internal hanya ke log server, tidak pernah ke respons klien.
+  console.error("INTERNAL_ERROR", err instanceof Error ? err.stack ?? err.message : String(err));
+  return c.json({ error: "INTERNAL_ERROR", message: "Terjadi kesalahan internal." }, 500);
 });
 
 // 1. Query-string secret guard
@@ -205,6 +237,13 @@ app.use("*", async (c, next) => {
       method === "PUT" &&
       (/^\/v1\/artifacts\/[^/]+\/upload$/.test(path) || /^\/v1\/inputs\/[^/]+\/upload$/.test(path))
     ) {
+      const clHeader = c.req.header("content-length");
+      if (clHeader) {
+        const cl = Number(clHeader);
+        if (Number.isFinite(cl) && cl > R2_MAX_ARTIFACT_BYTES) {
+          return c.json({ error: "PAYLOAD_TOO_LARGE", max_bytes: R2_MAX_ARTIFACT_BYTES }, 413);
+        }
+      }
       await next();
       return;
     }
@@ -327,10 +366,19 @@ app.get("/v1/version", (c) => {
 
 // Admin bootstrap seed
 app.post("/v1/admin/seed-mvp", async (c) => {
+  const ip = getClientIp(c);
   const bootstrapToken = c.env.MUSEHUB_BOOTSTRAP_TOKEN;
   if (!bootstrapToken) {
     return c.json({ error: "BOOTSTRAP_NOT_CONFIGURED" }, 500);
   }
+  // Rate limit dicek SEBELUM token dibaca/dibandingkan: IP yang sudah
+  // melewati batas kegagalan tetap ditolak 429 walau tokennya benar.
+  const seedRl = checkSeedRateLimit(ip);
+  if (seedRl.limited) {
+    c.header("Retry-After", String(seedRl.retryAfterSecs));
+    return c.json({ error: "RATE_LIMIT_EXCEEDED" }, 429);
+  }
+
   const auth = c.req.header("authorization");
   const headerToken =
     auth && /^Bearer\s+(.+)$/i.test(auth.trim())
@@ -338,17 +386,25 @@ app.post("/v1/admin/seed-mvp", async (c) => {
       : c.req.header("x-bootstrap-token") ?? "";
 
   if (!headerToken || !constantTimeEqual(headerToken, bootstrapToken)) {
+    recordSeedFailure(ip);
     return c.json({ error: "UNAUTHORIZED" }, 401);
   }
+  seedFailureBuckets.delete(ip);
 
   let options: { project_token_budget?: number } | undefined;
   const raw = c.get("rawBody") ?? "";
   if (raw.trim().length > 0) {
+    let json: unknown;
     try {
-      options = JSON.parse(raw) as { project_token_budget?: number };
+      json = JSON.parse(raw);
     } catch {
       return c.json({ error: "INVALID_JSON" }, 400);
     }
+    const parsedSeed = SeedMvpSchema.safeParse(json);
+    if (!parsedSeed.success) {
+      return c.json({ error: "VALIDATION_ERROR", details: parsedSeed.error.flatten() }, 400);
+    }
+    options = parsedSeed.data;
   }
 
   const res = await getControlPlaneStub(c.env).seedMvp(options);
@@ -1072,6 +1128,35 @@ app.post("/v1/artifacts/upload-url", requireAuth("any"), async (c) => {
   );
 });
 
+async function readBodyWithLimit(
+  c: Context<{ Bindings: Env; Variables: AppVariables }>,
+  maxBytes: number
+): Promise<Uint8Array | null> {
+  const body = c.req.raw.body;
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 async function handleSignedUpload(c: Context<{ Bindings: Env; Variables: AppVariables }>, targetType: "artifact" | "input", id: string) {
   const expStr = c.req.query("exp");
   const sig = c.req.query("sig");
@@ -1090,8 +1175,25 @@ async function handleSignedUpload(c: Context<{ Bindings: Env; Variables: AppVari
   const valid = await verifyArtifactHmac(secrets, `upload:${id}`, target.project_id, expEpoch, sig);
   if (!valid) return c.json({ error: "INVALID_SIGNATURE" }, 403);
 
-  const buf = await c.req.arrayBuffer();
-  const bytes = new Uint8Array(buf);
+  // MIME seketat POST /v1/artifacts mode R2: target dan header harus di allowlist
+  // dan saling cocok.
+  const headerMime = (c.req.header("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (!R2_ALLOWED_MIMES.has(target.mime_type) || (headerMime && headerMime !== target.mime_type)) {
+    return c.json({ error: "UNSUPPORTED_MEDIA_TYPE", mime_type: headerMime || target.mime_type }, 415);
+  }
+
+  // Batas keras 10 MB sebelum membaca (content-length) dan saat membaca (streaming).
+  const clHeader = c.req.header("content-length");
+  if (clHeader) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > R2_MAX_ARTIFACT_BYTES) {
+      return c.json({ error: "ARTIFACT_TOO_LARGE", max_bytes: R2_MAX_ARTIFACT_BYTES }, 413);
+    }
+  }
+  const bytes = await readBodyWithLimit(c, R2_MAX_ARTIFACT_BYTES);
+  if (!bytes) {
+    return c.json({ error: "ARTIFACT_TOO_LARGE", max_bytes: R2_MAX_ARTIFACT_BYTES }, 413);
+  }
   if (target.size_bytes > 0 && target.size_bytes !== bytes.byteLength) {
     return c.json(
       { error: "ARTIFACT_SIZE_MISMATCH", expected: target.size_bytes, actual: bytes.byteLength },
@@ -1101,7 +1203,10 @@ async function handleSignedUpload(c: Context<{ Bindings: Env; Variables: AppVari
   const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
   const sha256 = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
   const hdrSha = c.req.header("x-artifact-sha256")?.trim().toLowerCase();
-  if (hdrSha && hdrSha !== sha256) {
+  if (!hdrSha) {
+    return c.json({ error: "ARTIFACT_SHA256_REQUIRED" }, 400);
+  }
+  if (!/^[a-f0-9]{64}$/.test(hdrSha) || hdrSha !== sha256) {
     return c.json({ error: "ARTIFACT_SHA256_MISMATCH", expected: hdrSha, actual: sha256 }, 422);
   }
 
@@ -1143,9 +1248,10 @@ app.post("/v1/missions", requireAuth("any"), async (c) => {
 });
 
 app.get("/v1/missions", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
   const projectId = c.req.query("project_id") ?? null;
   const limit = Number(c.req.query("limit") ?? "20") || 20;
-  const res = await getControlPlaneStub(c.env).listMissions(projectId, limit);
+  const res = await getControlPlaneStub(c.env).listMissions(principal, projectId, limit);
   return c.json(res.body, res.status as 200);
 });
 
@@ -1162,7 +1268,7 @@ app.post("/v1/missions/:missionId/inputs", requireAuth("any"), async (c) => {
   const parsed = parseJsonBody(c, CreateMissionInputSchema);
   if (!parsed.ok) return parsed.response;
   const stub = getControlPlaneStub(c.env);
-  const access = await stub.checkMissionInputAccess(missionId, principal);
+  const access = await stub.checkMissionInputAccess(missionId, principal, parsed.data.task_id ?? null);
   if (!access.ok || !access.projectId) return c.json({ error: access.error ?? "ACCESS_DENIED" }, (access.status ?? 403) as 403);
 
   const inputId = uid("inp");

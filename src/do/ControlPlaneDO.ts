@@ -115,6 +115,24 @@ export class ControlPlaneDO extends DurableObject<Env> {
   }
 
 
+  // Otorisasi terpusat Tiket #1: scope selalu diturunkan dari principal +
+  // project_nodes, bukan dipercaya dari parameter pemanggil.
+  private assertProjectMemberSync(principal: AuthPrincipal, projectId: string | null): boolean {
+    if (principal.kind === "operator") return true;
+    if (!projectId) return false;
+    const mem = this.sql
+      .exec<{ node_id: string }>(
+        `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+        projectId, principal.nodeId
+      )
+      .toArray()[0];
+    return Boolean(mem);
+  }
+
+  private assertSameProjectSync(expectedProjectId: string | null, actualProjectId: string | null): boolean {
+    return expectedProjectId !== null && actualProjectId !== null && expectedProjectId === actualProjectId;
+  }
+
   private getClusterStateSync(): {
     workload_mode: "HEAVY_DISCOVERY" | "LIGHT_ROUTINE";
     heartbeat_ttl_secs: number;
@@ -2549,6 +2567,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
       if (task.status !== "completed" && task.status !== "approved") {
         return { status: 409, body: { error: "TASK_NOT_REVIEWABLE", status: task.status } };
       }
+      if (input.sample_artifact_id) {
+        const sample = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM artifacts WHERE id = ? LIMIT 1`, input.sample_artifact_id)
+          .toArray()[0];
+        if (!sample) return { status: 404, body: { error: "SAMPLE_ARTIFACT_NOT_FOUND" } };
+        if (!this.assertSameProjectSync(task.project_id, sample.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
 
       const policyThreshold = this.getProjectPolicyThresholdSync(task.project_id);
       const effectiveThreshold = Math.max(policyThreshold, input.min_quality_threshold ?? policyThreshold);
@@ -3647,6 +3674,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
         if (!input.mission_id) return { status: 400, body: { error: "MISSION_ID_REQUIRED_FOR_INPUT" } };
         const mission = this.sql.exec<{ id: string }>(`SELECT id FROM missions WHERE id = ? AND project_id = ? LIMIT 1`, input.mission_id, input.project_id).toArray()[0];
         if (!mission) return { status: 404, body: { error: "MISSION_NOT_FOUND" } };
+        if (input.task_id) {
+          const refTask = this.sql
+            .exec<{ project_id: string }>(`SELECT project_id FROM tasks WHERE id = ? LIMIT 1`, input.task_id)
+            .toArray()[0];
+          if (!refTask) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+          if (!this.assertSameProjectSync(input.project_id, refTask.project_id)) {
+            return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+          }
+        }
         const inputId = uid("inp");
         const storageKey = `projects/${input.project_id}/inputs/${inputId}`;
         const kind = new Set(["pdf", "image", "video", "document"]).has(input.kind) ? input.kind : "document";
@@ -3817,12 +3853,28 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async listMissions(projectId?: string | null, limit = 20): Promise<DoHttpResult> {
+  async listMissions(principal: AuthPrincipal, projectId?: string | null, limit = 20): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const capped = Math.min(Math.max(1, limit), 100);
-      const rows = projectId
-        ? this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM missions WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`, projectId, capped).toArray()
-        : this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM missions ORDER BY created_at DESC LIMIT ?`, capped).toArray();
+      if (principal.kind === "node" && projectId && !this.assertProjectMemberSync(principal, projectId)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      let rows: Record<string, SqlStorageValue>[];
+      if (projectId) {
+        rows = this.sql.exec<Record<string, SqlStorageValue>>(
+          `SELECT * FROM missions WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`, projectId, capped
+        ).toArray();
+      } else if (principal.kind === "node") {
+        rows = this.sql.exec<Record<string, SqlStorageValue>>(
+          `SELECT * FROM missions
+           WHERE EXISTS (SELECT 1 FROM project_nodes pn WHERE pn.project_id = missions.project_id AND pn.node_id = ?)
+           ORDER BY created_at DESC LIMIT ?`, principal.nodeId, capped
+        ).toArray();
+      } else {
+        rows = this.sql.exec<Record<string, SqlStorageValue>>(
+          `SELECT * FROM missions ORDER BY created_at DESC LIMIT ?`, capped
+        ).toArray();
+      }
       return { status: 200, body: { items: rows } };
     });
   }
@@ -3835,7 +3887,20 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, mission.project_id, principal.nodeId).toArray()[0];
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
-      const tasks = this.sql.exec<Record<string, any>>(`SELECT * FROM tasks WHERE mission_id = ? ORDER BY created_at ASC`, missionId).toArray()
+      const tasks = this.sql.exec<Record<string, any>>(
+        // Proyeksi eksplisit seluruh kolom non-rahasia tasks; satu-satunya
+        // kolom yang dibuang adalah lease_token_hash (hash kredensial lease).
+        `SELECT id, project_id, mission_id, run_id, parent_task_id, idempotency_key, protocol_version,
+                context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
+                assigned_node_id, status, side_effect_risk, priority, objective, context_json,
+                acceptance_json, constraints_json, required_skills_json, execution_method,
+                fallback_method, fallback_config_json, output_limit_words, token_budget,
+                max_token_budget, reserved_tokens, token_used, is_pilot, qa_status,
+                quality_score, lease_duration_secs, max_runtime_secs, timeout_secs, revision_count,
+                max_revisions, started_at, attempt_count, max_attempts, fencing_token, lease_expires_at,
+                result_hash, result_json, available_at, deadline_at, created_at, updated_at
+         FROM tasks WHERE mission_id = ? ORDER BY created_at ASC`, missionId
+      ).toArray()
         .map((t) => ({ ...t, required_skills: safeJsonParse<string[]>(t.required_skills_json, []) }));
       const inputs = this.sql.exec<Record<string, any>>(`SELECT * FROM input_artifacts WHERE mission_id = ? ORDER BY created_at ASC`, missionId).toArray()
         .map((ia) => ({ ...ia, extraction_metadata: safeJsonParse<Record<string, any>>(ia.extraction_metadata_json, {}) }));
@@ -3851,6 +3916,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
     driveUrl: string | null; driveFileId: string | null; extractionMetadata: Record<string, any>; uploadedBy: string;
   }): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
+      if (params.taskId) {
+        const refTask = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM tasks WHERE id = ? LIMIT 1`, params.taskId)
+          .toArray()[0];
+        if (!refTask) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+        if (!this.assertSameProjectSync(params.projectId, refTask.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
       const nowIso = nowRfc3339();
       const hasMeta = Object.keys(params.extractionMetadata ?? {}).length > 0;
       const extractionStatus = hasMeta ? "ready" : "pending";
@@ -3877,13 +3951,25 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async checkMissionInputAccess(missionId: string, principal: AuthPrincipal): Promise<{ ok: boolean; status?: number; error?: string; projectId?: string }> {
+  async checkMissionInputAccess(
+    missionId: string,
+    principal: AuthPrincipal,
+    taskId?: string | null
+  ): Promise<{ ok: boolean; status?: number; error?: string; projectId?: string }> {
     return this.ctx.storage.transactionSync(() => {
       const mission = this.sql.exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM missions WHERE id = ? LIMIT 1`, missionId).toArray()[0];
       if (!mission) return { ok: false, status: 404, error: "MISSION_NOT_FOUND" };
-      if (principal.kind === "node") {
-        const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`, mission.project_id, principal.nodeId).toArray()[0];
-        if (!mem) return { ok: false, status: 403, error: "PROJECT_ACCESS_DENIED" };
+      if (!this.assertProjectMemberSync(principal, mission.project_id)) {
+        return { ok: false, status: 403, error: "PROJECT_ACCESS_DENIED" };
+      }
+      if (taskId) {
+        const refTask = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM tasks WHERE id = ? LIMIT 1`, taskId)
+          .toArray()[0];
+        if (!refTask) return { ok: false, status: 404, error: "TASK_NOT_FOUND" };
+        if (!this.assertSameProjectSync(mission.project_id, refTask.project_id)) {
+          return { ok: false, status: 422, error: "CROSS_PROJECT_REFERENCE" };
+        }
       }
       return { ok: true, projectId: mission.project_id };
     });
@@ -3938,9 +4024,24 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const mem = this.sql.exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, input.project_id, principal.nodeId).toArray()[0];
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
-      const beforeArt = this.sql.exec<{ id: string }>(`SELECT id FROM artifacts WHERE id = ? LIMIT 1`, input.before_artifact_id).toArray()[0];
-      const afterArt = this.sql.exec<{ id: string }>(`SELECT id FROM artifacts WHERE id = ? LIMIT 1`, input.after_artifact_id).toArray()[0];
+      if (input.mission_id) {
+        const refMission = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM missions WHERE id = ? LIMIT 1`, input.mission_id)
+          .toArray()[0];
+        if (!refMission) return { status: 404, body: { error: "MISSION_NOT_FOUND" } };
+        if (!this.assertSameProjectSync(input.project_id, refMission.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
+      const beforeArt = this.sql.exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM artifacts WHERE id = ? LIMIT 1`, input.before_artifact_id).toArray()[0];
+      const afterArt = this.sql.exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM artifacts WHERE id = ? LIMIT 1`, input.after_artifact_id).toArray()[0];
       if (!beforeArt || !afterArt) return { status: 404, body: { error: "COMPARISON_ARTIFACT_NOT_FOUND" } };
+      if (
+        !this.assertSameProjectSync(input.project_id, beforeArt.project_id) ||
+        !this.assertSameProjectSync(input.project_id, afterArt.project_id)
+      ) {
+        return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+      }
 
       const nowIso = nowRfc3339();
       const proposalId = uid("prp");
@@ -3961,8 +4062,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
   async qaVerifyOptimizationProposal(proposalId: string, principal: AuthPrincipal, input: { qa_verification_status: "VERIFIED_NO_REGRESSION" | "QA_REJECTED"; before_score?: number; after_score?: number; notes: string }): Promise<DoHttpResult> {
     if (principal.kind === "node" && principal.role !== "qa") return { status: 403, body: { error: "QA_ROLE_REQUIRED" } };
     return this.ctx.storage.transactionSync(() => {
-      const prop = this.sql.exec<{ id: string }>(`SELECT id FROM optimization_proposals WHERE id = ? LIMIT 1`, proposalId).toArray()[0];
+      const prop = this.sql.exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM optimization_proposals WHERE id = ? LIMIT 1`, proposalId).toArray()[0];
       if (!prop) return { status: 404, body: { error: "PROPOSAL_NOT_FOUND" } };
+      if (!this.assertProjectMemberSync(principal, prop.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       const nowIso = nowRfc3339();
       const reviewerId = principal.kind === "node" ? principal.nodeId : null;
       const nextOperatorStatus = input.qa_verification_status === "VERIFIED_NO_REGRESSION" ? "pending" : "hidden";
@@ -4036,33 +4140,73 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 400, body: { error: "PROJECT_ID_REQUIRED" } };
       }
 
-      if (principal.kind === "node") {
-        if (!input.source_task_id) {
-          return { status: 400, body: { error: "SOURCE_TASK_ID_REQUIRED" } };
-        }
-        if (targetProjectId) {
-          const mem = this.sql
-            .exec<{ node_id: string }>(`SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`, targetProjectId, principal.nodeId)
-            .toArray()[0];
-          if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
-        }
+      if (principal.kind === "node" && !input.source_task_id) {
+        return { status: 400, body: { error: "SOURCE_TASK_ID_REQUIRED" } };
+      }
+      if (targetProjectId && !this.assertProjectMemberSync(principal, targetProjectId)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
 
-      // Check duplicate via content_hash
+      // Referensi sumber wajib ada dan seproject dengan target. Untuk
+      // shared_skill, node wajib anggota project asal source_task agar
+      // kandidat generik tidak bisa dipalsukan lintas scope.
+      let srcTask: { project_id: string; run_id: string | null } | undefined;
+      if (input.source_task_id) {
+        srcTask = this.sql
+          .exec<{ project_id: string; run_id: string | null }>(
+            `SELECT project_id, run_id FROM tasks WHERE id = ? LIMIT 1`, input.source_task_id
+          )
+          .toArray()[0];
+        if (!srcTask) return { status: 404, body: { error: "SOURCE_TASK_NOT_FOUND" } };
+        if (targetProjectId && !this.assertSameProjectSync(targetProjectId, srcTask.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+        if (!targetProjectId && !this.assertProjectMemberSync(principal, srcTask.project_id)) {
+          return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        }
+        if (input.run_id && srcTask.run_id && input.run_id !== srcTask.run_id) {
+          return { status: 422, body: { error: "RUN_ID_MISMATCH" } };
+        }
+      }
+      if (input.source_artifact_id) {
+        const srcArt = this.sql
+          .exec<{ project_id: string }>(`SELECT project_id FROM artifacts WHERE id = ? LIMIT 1`, input.source_artifact_id)
+          .toArray()[0];
+        if (!srcArt) return { status: 404, body: { error: "SOURCE_ARTIFACT_NOT_FOUND" } };
+        const expectedProjectId = targetProjectId ?? srcTask?.project_id ?? null;
+        if (expectedProjectId && !this.assertSameProjectSync(expectedProjectId, srcArt.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+        if (!expectedProjectId && !this.assertProjectMemberSync(principal, srcArt.project_id)) {
+          return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+        }
+      }
+      const effectiveMemRunId = input.run_id ?? srcTask?.run_id ?? null;
+
+      // Dedup sadar workstream/run: konten sama di scope lain bukan duplikat
+      // dan tidak boleh mengembalikan memory_id lintas workstream.
       const dup = targetProjectId
         ? this.sql
             .exec<{ id: string; status: string }>(
               `SELECT id, status FROM memory_entries
-               WHERE project_id = ? AND scope = ? AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
+               WHERE project_id = ? AND scope = ? AND workstream = ?
+                 AND COALESCE(run_id, '') = COALESCE(?, '')
+                 AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
               targetProjectId,
               input.scope,
+              input.workstream,
+              effectiveMemRunId,
               contentHash
             )
             .toArray()[0]
         : this.sql
             .exec<{ id: string; status: string }>(
               `SELECT id, status FROM memory_entries
-               WHERE project_id IS NULL AND scope = 'shared_skill' AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
+               WHERE project_id IS NULL AND scope = 'shared_skill' AND workstream = ?
+                 AND COALESCE(run_id, '') = COALESCE(?, '')
+                 AND content_hash = ? AND status IN ('candidate', 'active') LIMIT 1`,
+              input.workstream,
+              effectiveMemRunId,
               contentHash
             )
             .toArray()[0];
@@ -4093,11 +4237,6 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const memId = uid("mem");
       const candExp = addSecondsRfc3339(nowIso, 7 * 86400);
-
-      const srcTaskRun = input.source_task_id
-        ? this.sql.exec<{ run_id: string | null }>(`SELECT run_id FROM tasks WHERE id = ? LIMIT 1`, input.source_task_id).toArray()[0]?.run_id ?? null
-        : null;
-      const effectiveMemRunId = input.run_id ?? srcTaskRun;
 
       this.sql.exec(
         `INSERT INTO memory_entries (
@@ -4165,6 +4304,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
         .toArray()[0];
 
       if (!row) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (row.scope === "shared_skill" && principal.kind !== "operator") {
+        return { status: 403, body: { error: "OPERATOR_ONLY_SHARED_SKILL" } };
+      }
+      if (row.project_id && !this.assertProjectMemberSync(principal, row.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       if (row.status !== "candidate") {
         return { status: 409, body: { error: "MEMORY_NOT_CANDIDATE", status: row.status } };
       }
@@ -4277,9 +4422,18 @@ export class ControlPlaneDO extends DurableObject<Env> {
     }
     const res = this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
-      const oldRow = this.sql.exec<{ id: string; status: string }>(`SELECT id, status FROM memory_entries WHERE id = ?`, oldMemoryId).toArray()[0];
-      const newRow = this.sql.exec<{ id: string }>(`SELECT id FROM memory_entries WHERE id = ?`, newMemoryId).toArray()[0];
+      const oldRow = this.sql.exec<{ id: string; status: string; project_id: string | null; scope: string }>(`SELECT id, status, project_id, scope FROM memory_entries WHERE id = ?`, oldMemoryId).toArray()[0];
+      const newRow = this.sql.exec<{ id: string; project_id: string | null; scope: string }>(`SELECT id, project_id, scope FROM memory_entries WHERE id = ?`, newMemoryId).toArray()[0];
       if (!oldRow || !newRow) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (oldRow.scope !== newRow.scope || (oldRow.project_id ?? null) !== (newRow.project_id ?? null)) {
+        return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+      }
+      if (oldRow.scope === "shared_skill" && principal.kind !== "operator") {
+        return { status: 403, body: { error: "OPERATOR_ONLY_SHARED_SKILL" } };
+      }
+      if (oldRow.project_id && !this.assertProjectMemberSync(principal, oldRow.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
 
       const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
       this.sql.exec(
@@ -4371,8 +4525,26 @@ export class ControlPlaneDO extends DurableObject<Env> {
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const nowIso = nowRfc3339();
-      const mem = this.sql.exec<{ id: string }>(`SELECT id FROM memory_entries WHERE id = ? LIMIT 1`, memoryId).toArray()[0];
+      const mem = this.sql.exec<{ id: string; project_id: string | null; scope: string; status: string }>(
+        `SELECT id, project_id, scope, status FROM memory_entries WHERE id = ? LIMIT 1`, memoryId
+      ).toArray()[0];
       if (!mem) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (mem.project_id && !this.assertProjectMemberSync(principal, mem.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+      if (mem.status !== "active") {
+        return { status: 409, body: { error: "MEMORY_NOT_ACTIVE", status: mem.status } };
+      }
+      const refTask = this.sql
+        .exec<{ project_id: string }>(`SELECT project_id FROM tasks WHERE id = ? LIMIT 1`, taskId)
+        .toArray()[0];
+      if (!refTask) return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+      if (mem.project_id && !this.assertSameProjectSync(mem.project_id, refTask.project_id)) {
+        return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+      }
+      if (!mem.project_id && !this.assertProjectMemberSync(principal, refTask.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
       const delta =
         outcome === "helped_task" ? 0.25 : outcome === "unused" ? 0.0 : outcome === "rejected_qa" ? -0.25 : -0.5;
@@ -4415,6 +4587,22 @@ export class ControlPlaneDO extends DurableObject<Env> {
     relationType: string
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
+      const fromRow = this.sql.exec<{ id: string; project_id: string | null; scope: string }>(
+        `SELECT id, project_id, scope FROM memory_entries WHERE id = ? LIMIT 1`, fromMemoryId
+      ).toArray()[0];
+      const toRow = this.sql.exec<{ id: string; project_id: string | null; scope: string }>(
+        `SELECT id, project_id, scope FROM memory_entries WHERE id = ? LIMIT 1`, toMemoryId
+      ).toArray()[0];
+      if (!fromRow || !toRow) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+      if (fromRow.scope !== toRow.scope || (fromRow.project_id ?? null) !== (toRow.project_id ?? null)) {
+        return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+      }
+      if (fromRow.scope === "shared_skill" && principal.kind !== "operator") {
+        return { status: 403, body: { error: "OPERATOR_ONLY_SHARED_SKILL" } };
+      }
+      if (fromRow.project_id && !this.assertProjectMemberSync(principal, fromRow.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
       const nowIso = nowRfc3339();
       const actorId = principal.kind === "node" ? principal.nodeId : principal.operatorId;
       const id = uid("rel");
@@ -4435,18 +4623,31 @@ export class ControlPlaneDO extends DurableObject<Env> {
   async getMemoryById(memoryId: string, principal: AuthPrincipal): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
       const row = this.sql
-        .exec<Record<string, SqlStorageValue>>(`SELECT * FROM memory_entries WHERE id = ? LIMIT 1`, memoryId)
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT id, project_id, run_id, workstream, scope, memory_type, title, summary_compact,
+                  content, source_task_id, source_artifact_id, author_node_id, confidence,
+                  mission_type, tool_used, sop_locked, quality_score, usefulness_score, usage_count,
+                  status, valid_from, valid_until, revalidate_at, candidate_expires_at,
+                  superseded_by_id, promoted_by, index_status, created_at, updated_at
+           FROM memory_entries WHERE id = ? LIMIT 1`, memoryId
+        )
         .toArray()[0];
       if (!row) return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
-      if (principal.kind === "node" && row.project_id) {
-        const mem = this.sql
-          .exec<{ node_id: string }>(
-            `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ?`,
-            row.project_id as string,
-            principal.nodeId
-          )
-          .toArray()[0];
-        if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      if (principal.kind === "node") {
+        if (row.scope === "shared_skill") {
+          // Candidate/revoked shared tidak dikembalikan ke node biasa.
+          if (row.status !== "active") return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+        } else {
+          if (!this.assertProjectMemberSync(principal, row.project_id as string | null)) {
+            return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+          }
+          const canSeeCandidate =
+            row.status === "candidate" &&
+            (principal.role === "planner" || row.author_node_id === principal.nodeId);
+          if (row.status !== "active" && !canSeeCandidate) {
+            return { status: 404, body: { error: "MEMORY_NOT_FOUND" } };
+          }
+        }
       }
       return { status: 200, body: row };
     });
@@ -4458,7 +4659,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       project_id: string;
       query: string;
       workstream?: string;
-      include_shared_skill: boolean;
+      include_shared_skill?: boolean;
       top_k: number;
       detail_level: "compact" | "full";
       filters?: { run_id?: string; mission_type?: string; tool_used?: string; status?: string; sop_locked?: boolean; min_quality_score?: number };
@@ -4475,6 +4676,9 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
     const filterWorkstream = input.workstream?.trim() || undefined;
     const filterRunId = input.filters?.run_id?.trim() || undefined;
+    // shared_skill opt-in eksplisit: filter aktif + field absen = tidak ikut.
+    const includeSharedSkill =
+      input.include_shared_skill ?? !(filterWorkstream || filterRunId);
 
     const vecScores = new Map<string, number>();
     const searchMode = this.env.MEMORY_SEARCH_MODE ?? "fts5";
@@ -4486,10 +4690,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
         const vec = aiRes.data?.[0];
         if (vec && vec.length > 0) {
           const vecFilter: Record<string, any> = {
-            project_id: input.include_shared_skill ? { $in: [input.project_id, "__shared__"] } : input.project_id,
+            project_id: includeSharedSkill ? { $in: [input.project_id, "__shared__"] } : input.project_id,
             status: input.filters?.status ?? "active",
           };
           if (filterWorkstream) vecFilter.workstream = filterWorkstream;
+          if (filterRunId) vecFilter.run_id = filterRunId;
           if (input.filters?.mission_type) vecFilter.mission_type = input.filters.mission_type;
           if (input.filters?.tool_used) vecFilter.tool_used = input.filters.tool_used;
           if (input.filters?.sop_locked !== undefined) vecFilter.sop_locked = input.filters.sop_locked;
@@ -4526,8 +4731,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
       const filterClauses: string[] = [];
       const filterArgs: any[] = [];
-      if (filterRunId) { filterClauses.push(`AND (run_id = ? OR scope = 'shared_skill')`); filterArgs.push(filterRunId); }
-      if (filterWorkstream) { filterClauses.push(`AND (workstream = ? OR scope = 'shared_skill')`); filterArgs.push(filterWorkstream); }
+      if (filterRunId) { filterClauses.push(`AND run_id = ?`); filterArgs.push(filterRunId); }
+      if (filterWorkstream) { filterClauses.push(`AND workstream = ?`); filterArgs.push(filterWorkstream); }
       if (input.filters?.mission_type) { filterClauses.push(`AND mission_type = ?`); filterArgs.push(input.filters.mission_type); }
       if (input.filters?.tool_used) { filterClauses.push(`AND tool_used = ?`); filterArgs.push(input.filters.tool_used); }
       if (input.filters?.sop_locked !== undefined) { filterClauses.push(`AND sop_locked = ?`); filterArgs.push(input.filters.sop_locked ? 1 : 0); }
@@ -4541,20 +4746,21 @@ export class ControlPlaneDO extends DurableObject<Env> {
             `SELECT id, project_id, workstream, scope, memory_type, title, summary_compact, content, confidence, usefulness_score, mission_type, tool_used, sop_locked, quality_score, revalidate_at, updated_at
              FROM memory_entries WHERE id IN (${placeholders}) AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                AND ((scope = 'project' AND project_id = ?) OR (? = 1 AND scope = 'shared_skill' AND project_id IS NULL)) ${extraSql}`,
-            ...candidateIds, nowIso, input.project_id, input.include_shared_skill ? 1 : 0, ...filterArgs
+            ...candidateIds, nowIso, input.project_id, includeSharedSkill ? 1 : 0, ...filterArgs
           )
           .toArray();
       }
 
       if (activeRows.length === 0) {
-        const likePat = `%${input.query.trim().slice(0, 40)}%`;
+        const likeEscaped = input.query.trim().slice(0, 40).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+        const likePat = `%${likeEscaped}%`;
         activeRows = this.sql
           .exec<MemRow>(
             `SELECT id, project_id, workstream, scope, memory_type, title, summary_compact, content, confidence, usefulness_score, mission_type, tool_used, sop_locked, quality_score, revalidate_at, updated_at
              FROM memory_entries WHERE status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                AND ((scope = 'project' AND project_id = ?) OR (? = 1 AND scope = 'shared_skill' AND project_id IS NULL)) ${extraSql}
-               AND (title LIKE ? OR summary_compact LIKE ? OR content LIKE ?) ORDER BY updated_at DESC LIMIT ?`,
-            nowIso, input.project_id, input.include_shared_skill ? 1 : 0, ...filterArgs, likePat, likePat, likePat, input.top_k
+               AND (title LIKE ? ESCAPE '\\' OR summary_compact LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?`,
+            nowIso, input.project_id, includeSharedSkill ? 1 : 0, ...filterArgs, likePat, likePat, likePat, input.top_k
           )
           .toArray();
       }
@@ -4623,8 +4829,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
           });
         } else {
           const memData = this.ctx.storage.transactionSync(() => {
-            return this.sql.exec<{ project_id: string | null; workstream: string; scope: string; status: string; title: string; summary_compact: string; mission_type: string; tool_used: string; sop_locked: number; quality_score: number }>(
-              `SELECT project_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE id = ? LIMIT 1`, row.memory_id
+            return this.sql.exec<{ project_id: string | null; run_id: string | null; workstream: string; scope: string; status: string; title: string; summary_compact: string; mission_type: string; tool_used: string; sop_locked: number; quality_score: number }>(
+              `SELECT project_id, run_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE id = ? LIMIT 1`, row.memory_id
             ).toArray()[0];
           });
 
@@ -4647,6 +4853,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
             values: vec,
             metadata: {
               project_id: memData.project_id ?? "__shared__",
+              run_id: memData.run_id ?? "",
               workstream: memData.workstream || "general",
               scope: memData.scope,
               status: memData.status,
@@ -4695,15 +4902,15 @@ export class ControlPlaneDO extends DurableObject<Env> {
     const batchSize = Math.min(Math.max(1, options.batch_size ?? 25), 50);
     const afterId = options.cursor ?? "";
     const rows = this.ctx.storage.transactionSync(() => {
-      return this.sql.exec<{ id: string; project_id: string | null; workstream: string | null; scope: string; status: string; title: string; summary_compact: string; mission_type: string | null; tool_used: string | null; sop_locked: number | null; quality_score: number | null }>(
-        `SELECT id, project_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE status = 'active' AND id > ? ORDER BY id ASC LIMIT ?`,
+      return this.sql.exec<{ id: string; project_id: string | null; run_id: string | null; workstream: string | null; scope: string; status: string; title: string; summary_compact: string; mission_type: string | null; tool_used: string | null; sop_locked: number | null; quality_score: number | null }>(
+        `SELECT id, project_id, run_id, workstream, scope, status, title, summary_compact, mission_type, tool_used, sop_locked, quality_score FROM memory_entries WHERE status = 'active' AND id > ? ORDER BY id ASC LIMIT ?`,
         afterId, batchSize
       ).toArray();
     });
     if (rows.length === 0) return { status: 200, body: { processed: 0, upserted: 0, next_cursor: null, done: true } };
 
-    let upserted = 0;
     const nowIso = nowRfc3339();
+    const upsertedIds: string[] = [];
     if (this.env.AI && this.env.MEMORY_VECTORIZE && this.env.VECTORIZE_INDEX_READY === "true") {
       const aiRes = (await this.env.AI.run("@cf/baai/bge-m3", { text: rows.map((r) => `${r.title}\n${r.summary_compact}`) })) as { data?: number[][] };
       const vectors = aiRes.data ?? [];
@@ -4715,7 +4922,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
         items.push({
           id: r.id, values: vec,
           metadata: {
-            project_id: r.project_id ?? "__shared__", workstream: r.workstream || "general", scope: r.scope, status: "APPROVED",
+            project_id: r.project_id ?? "__shared__", run_id: r.run_id ?? "",
+            workstream: r.workstream || "general", scope: r.scope, status: r.status,
             mission_type: r.mission_type || "general", tool_used: r.tool_used || "legacy_v1",
             sop_locked: Boolean(r.sop_locked ?? 0), quality_score: Number(r.quality_score ?? 85.0),
           },
@@ -4723,15 +4931,26 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
       if (items.length > 0) {
         await this.env.MEMORY_VECTORIZE.upsert(items);
-        upserted = items.length;
+        upsertedIds.push(...items.map((item) => item.id));
       }
     }
+    const upserted = upsertedIds.length;
 
+    // Hanya baris yang benar-benar ter-upsert dan masih active sesudah await
+    // yang ditandai indexed. Index belum siap / upserted 0 tidak menandai apa pun.
+    const revokedIds: string[] = [];
     this.ctx.storage.transactionSync(() => {
-      for (const r of rows) {
+      for (const id of upsertedIds) {
+        const current = this.sql
+          .exec<{ status: string }>(`SELECT status FROM memory_entries WHERE id = ? LIMIT 1`, id)
+          .toArray()[0];
+        if (!current || current.status !== "active") {
+          revokedIds.push(id);
+          continue;
+        }
         this.sql.exec(
-          `UPDATE memory_entries SET mission_type = COALESCE(NULLIF(mission_type, ''), 'general'), tool_used = COALESCE(NULLIF(tool_used, ''), 'legacy_v1'), sop_locked = COALESCE(sop_locked, 0), quality_score = COALESCE(quality_score, 85.0), embedding_version = 'v2', index_status = 'indexed', updated_at = ? WHERE id = ?`,
-          nowIso, r.id
+          `UPDATE memory_entries SET mission_type = COALESCE(NULLIF(mission_type, ''), 'general'), tool_used = COALESCE(NULLIF(tool_used, ''), 'legacy_v1'), sop_locked = COALESCE(sop_locked, 0), quality_score = COALESCE(quality_score, 85.0), embedding_version = 'v2', index_status = 'indexed', updated_at = ? WHERE id = ? AND status = 'active'`,
+          nowIso, id
         );
       }
       this.sql.exec(
@@ -4739,8 +4958,20 @@ export class ControlPlaneDO extends DurableObject<Env> {
         uid("aud"), operatorId, JSON.stringify({ batch_count: rows.length, upserted }), nowIso
       );
     });
+    if (revokedIds.length > 0 && this.env.MEMORY_VECTORIZE) {
+      await this.env.MEMORY_VECTORIZE.deleteByIds(revokedIds);
+      this.ctx.storage.transactionSync(() => {
+        for (const id of revokedIds) {
+          this.sql.exec(
+            `UPDATE memory_entries SET index_status = 'deleted', updated_at = ? WHERE id = ? AND status != 'active'`,
+            nowIso, id
+          );
+        }
+      });
+    }
 
     const nextCursor = rows.length === batchSize ? rows[rows.length - 1]!.id : null;
     return { status: 200, body: { processed: rows.length, upserted, next_cursor: nextCursor, done: nextCursor === null } };
   }
+
 }

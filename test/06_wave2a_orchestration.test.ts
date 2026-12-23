@@ -303,6 +303,7 @@ describe("Wave 2A: Modular Skills, DAG, Multimodal R2, Elastic CTR-05, Optimizat
       method: "PUT",
       headers: {
         "Content-Type": "video/mp4",
+        "X-Artifact-Sha256": expectedHash,
       },
       body: "hello-mp4-v2",
     });
