@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MuseHub Node Helper (Control Plane v5.5.5 + Global Vector Memory v1.2)
+MuseHub Node Helper (Control Plane v5.8.0 + Global Vector Memory v1.2 + T02 Node Messages & Selective Wake)
 Pure Python 3 standard-library client for MuseHub worker nodes.
 
 Features:
@@ -21,6 +21,8 @@ import hashlib
 import json
 import os
 import random
+import re
+import secrets
 import shutil
 import signal
 import socket
@@ -32,15 +34,37 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
-HELPER_VERSION = "5.7.0"
+HELPER_VERSION = "5.8.0"
 REDACTED = "[REDACTED_IN_CHECKPOINT]"
 CONNECTOR_AUTH_MARKER = "__MUSEHUB_CUSTOM_CONNECTOR__"
+
+OPERATOR_MAILBOX = "@operator"
+NODE_MESSAGE_KINDS = (
+    "PROGRESS",
+    "ASSIGN",
+    "APPROVAL_REQ",
+    "QUESTION",
+    "DECISION",
+    "HANDOFF_DONE",
+    "FAILED",
+)
+NODE_MESSAGE_STATES = ("pending", "acked", "revoked")
+NODE_DECISION_VALUES = ("approve", "reject", "answer")
+WAKE_MODES = ("hook", "cron", "manual")
+WAKE_SCOPES = ("node", "role")
+NODE_MESSAGE_MAX_PAYLOAD_BYTES = 4096
+NODE_MESSAGE_MAX_ARTIFACT_REFS = 10
+
+_ID_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_NODE_MAILBOX_RE = re.compile(r"^(@operator|[A-Za-z0-9_-]{2,32})$")
+_ORIGIN_SURFACE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
+_SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
 def get_self_sha256() -> str:
@@ -90,7 +114,7 @@ def load_env_file_if_needed(env_path: Optional[str] = None) -> None:
             os.environ[k] = v
 
 
-def get_config() -> Tuple[str, str, str, Path]:
+def get_config(require_node_id: bool = True) -> Tuple[str, str, str, Path]:
     load_env_file_if_needed()
     api_url = (os.environ.get("MUSEHUB_API_URL") or os.environ.get("MUSEHUB_SERVER_URL") or "").rstrip("/")
     node_id = os.environ.get("MUSEHUB_NODE_ID", "").strip()
@@ -110,7 +134,7 @@ def get_config() -> Tuple[str, str, str, Path]:
         else:
             state_dir = Path.home() / ".local" / "state" / "musehub"
 
-    if not api_url or not node_id or not node_key:
+    if not api_url or not node_key or (require_node_id and not node_id):
         raise RuntimeError(
             "Missing MUSEHUB_API_URL, MUSEHUB_NODE_ID, or node authentication"
         )
@@ -190,6 +214,76 @@ class CheckpointStore:
             raise
 
 
+def _safe_wake_key(target: str, scope: Optional[str] = None) -> str:
+    raw = f"{target}:{scope}" if scope else target
+    prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-") or "target"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix[:48]}_{digest}"
+
+
+class WakeStateStore:
+    """Isolated lock + atomic ETag cache for GET /v1/wake/:target.
+
+    Kept separate from CheckpointStore so task lease resets ({}) never erase
+    cached wake ETags or contend with task checkpoint locking.
+    """
+
+    def __init__(self, state_dir: Path, target: str, scope: Optional[str] = None) -> None:
+        self.wake_dir = state_dir / "wake"
+        self.wake_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+        try:
+            os.chmod(self.wake_dir, 0o700)
+        except OSError:
+            pass
+        key = _safe_wake_key(target, scope)
+        self.lock_path = self.wake_dir / f"{key}.lock"
+        self.state_path = self.wake_dir / f"{key}.json"
+        self._lock_fp = open(self.lock_path, "a+", encoding="utf-8")
+        fcntl.flock(self._lock_fp.fileno(), fcntl.LOCK_EX)
+
+    def close(self) -> None:
+        try:
+            fcntl.flock(self._lock_fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._lock_fp.close()
+
+    def read(self) -> Dict[str, Any]:
+        if not self.state_path.exists():
+            return {}
+        try:
+            raw = self.state_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            # Wake cache is an optimization hint; recover gracefully on corruption.
+            return {}
+
+    def write_atomic(self, data: Dict[str, Any]) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.wake_dir), prefix=f".{self.state_path.name}.tmp."
+        )
+        try:
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.state_path)
+            os.chmod(self.state_path, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
 def _is_initial_network_timeout(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
@@ -210,6 +304,7 @@ def _http_request_bytes(
     timeout: int = 30,
     accept: str = "application/json",
     retry_on_timeout: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, bytes, Any]:
     """Send one HTTP request with optional initial-timeout retry.
 
@@ -235,6 +330,10 @@ def _http_request_bytes(
             "User-Agent": USER_AGENT,
             "Accept": accept,
         }
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hk and hv is not None:
+                    headers[str(hk)] = str(hv)
         if node_key and node_key != CONNECTOR_AUTH_MARKER:
             headers["Authorization"] = f"Bearer {node_key}"
         if lease_token:
@@ -261,7 +360,10 @@ def _http_request_bytes(
             with opener.open(req, timeout=timeout) as resp:
                 return resp.getcode(), resp.read(), resp.headers
         except urllib.error.HTTPError as err:
-            return err.code, err.read(), err.headers
+            try:
+                return err.code, err.read(), err.headers
+            finally:
+                err.close()
         except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
             if retry_on_timeout and attempt == 0 and _is_initial_network_timeout(exc):
                 time.sleep(1)
@@ -269,6 +371,36 @@ def _http_request_bytes(
             raise
 
     raise RuntimeError("unreachable HTTP retry state")
+
+
+def http_json_with_headers(
+    method: str,
+    url: str,
+    node_key: Optional[str] = None,
+    body: Optional[Dict[str, Any]] = None,
+    lease_token: Optional[str] = None,
+    timeout: int = 30,
+    retry_on_timeout: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, Any], Any]:
+    status, raw_bytes, resp_headers = _http_request_bytes(
+        method,
+        url,
+        node_key=node_key,
+        body=body,
+        lease_token=lease_token,
+        timeout=timeout,
+        retry_on_timeout=retry_on_timeout,
+        extra_headers=extra_headers,
+    )
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {"raw": raw}
+    if not isinstance(parsed, dict):
+        parsed = {"value": parsed}
+    return status, parsed, resp_headers
 
 
 def http_json(
@@ -279,8 +411,9 @@ def http_json(
     lease_token: Optional[str] = None,
     timeout: int = 30,
     retry_on_timeout: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    status, raw_bytes, _ = _http_request_bytes(
+    status, parsed, _ = http_json_with_headers(
         method,
         url,
         node_key=node_key,
@@ -288,14 +421,8 @@ def http_json(
         lease_token=lease_token,
         timeout=timeout,
         retry_on_timeout=retry_on_timeout,
+        extra_headers=extra_headers,
     )
-    raw = raw_bytes.decode("utf-8", errors="replace")
-    try:
-        parsed = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError:
-        parsed = {"raw": raw}
-    if not isinstance(parsed, dict):
-        parsed = {"value": parsed}
     return status, parsed
 
 def _quarantine_pending(
@@ -425,6 +552,32 @@ def reconcile_pending(
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
+    strict_task_id = (getattr(args, "task_id", None) or "").strip() or None
+    strict_ctx_hash = (getattr(args, "expected_context_hash", None) or "").strip() or None
+    if bool(strict_task_id) != bool(strict_ctx_hash):
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "error": "invalid_strict_claim_args",
+                    "detail": "Both --task-id and --expected-context-hash must be provided together",
+                }
+            )
+            + "\n"
+        )
+        return 2
+    if strict_ctx_hash and not _SHA256_HEX_RE.match(strict_ctx_hash):
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "error": "invalid_strict_claim_args",
+                    "detail": "--expected-context-hash must be 64 hex characters",
+                }
+            )
+            + "\n"
+        )
+        return 2
+    strict_mode = bool(strict_task_id and strict_ctx_hash)
+
     api_url, node_id, node_key, state_dir = get_config()
     store = CheckpointStore(state_dir, node_id)
     store_closed = False
@@ -446,33 +599,59 @@ def cmd_claim(args: argparse.Namespace) -> int:
                     store.write_atomic({})
                     state = {}
                 elif t_status == 200:
+                    if strict_mode:
+                        sys.stderr.write(
+                            json.dumps(
+                                {
+                                    "error": "node_busy",
+                                    "active_task_id": lease_task_id,
+                                    "requested_task_id": strict_task_id,
+                                }
+                            )
+                            + "\n"
+                        )
+                        return 1
                     return 0
                 else:
                     raise RuntimeError(
                         f"Failed to verify active_lease task status ({lease_task_id}): HTTP {t_status}"
                     )
 
-        status, resp = http_json(
-            "POST", f"{api_url}/v1/nodes/{node_id}/claim", node_key=node_key
-        )
-        if status == 204 or status == 429:
-            return 0
-        if status == 409 and resp.get("code") == "node_busy":
-            return 0
+        if strict_mode:
+            status, resp = http_json(
+                "POST",
+                f"{api_url}/v1/nodes/{node_id}/claim",
+                node_key=node_key,
+                body={
+                    "task_id": strict_task_id,
+                    "expected_context_hash": strict_ctx_hash,
+                },
+                retry_on_timeout=False,
+            )
+        else:
+            status, resp = http_json(
+                "POST", f"{api_url}/v1/nodes/{node_id}/claim", node_key=node_key
+            )
+        if not strict_mode:
+            if status == 204 or status == 429:
+                return 0
+            if status == 409 and resp.get("code") == "node_busy":
+                return 0
         if status != 200:
             sys.stderr.write(json.dumps({"error": "claim_failed", "status": status, "detail": resp}) + "\n")
             return 1
 
-        new_state = {
-            "active_lease": {
-                "task_id": resp["task_id"],
-                "project_id": resp["project_id"],
-                "role": resp.get("role"),
-                "fencing_token": resp["fencing_token"],
-                "lease_token": resp["lease_token"],
-                "lease_expires_at": resp["lease_expires_at"],
-            }
+        active_lease_record: Dict[str, Any] = {
+            "task_id": resp["task_id"],
+            "project_id": resp["project_id"],
+            "role": resp.get("role"),
+            "fencing_token": resp["fencing_token"],
+            "lease_token": resp["lease_token"],
+            "lease_expires_at": resp["lease_expires_at"],
         }
+        if "context_hash" in resp and resp["context_hash"] is not None:
+            active_lease_record["context_hash"] = resp["context_hash"]
+        new_state = {"active_lease": active_lease_record}
         store.write_atomic(new_state)
         store.close()
         store_closed = True
@@ -932,7 +1111,7 @@ def cmd_api(args: argparse.Namespace) -> int:
     helper request. GET retries an initial network timeout once; mutations do
     not unless --retry-timeout is explicitly supplied.
     """
-    api_url, _, node_key, _ = get_config()
+    api_url, _, node_key, _ = get_config(require_node_id=False)
     method = args.method.upper()
     path = args.path.strip()
 
@@ -1049,12 +1228,484 @@ def cmd_status(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _now_utc_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _get_header_ci(headers: Any, name: str) -> Optional[str]:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val).strip()
+        target = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target:
+                return str(v).strip()
+    return None
+
+
+def _generate_idempotency_key(node_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "-", (node_id or "op")).strip("._-") or "op"
+    ms = int(time.time() * 1000)
+    rand = secrets.token_hex(4)
+    return f"msg-{clean[:20]}-{ms}-{rand}"
+
+
+def _parse_artifact_refs(raw_refs: Optional[List[str]]) -> List[Dict[str, str]]:
+    if not raw_refs:
+        return []
+    if len(raw_refs) > NODE_MESSAGE_MAX_ARTIFACT_REFS:
+        raise ValueError(
+            f"Too many --artifact-ref entries ({len(raw_refs)} > {NODE_MESSAGE_MAX_ARTIFACT_REFS})"
+        )
+    parsed: List[Dict[str, str]] = []
+    for item in raw_refs:
+        if ":" not in item:
+            raise ValueError(
+                f"Invalid --artifact-ref '{item}': expected '<artifact_id>:<64-hex-sha256>'"
+            )
+        artifact_id, sha = item.rsplit(":", 1)
+        artifact_id = artifact_id.strip()
+        sha = sha.strip().lower()
+        if not artifact_id or len(artifact_id) > 128 or not _SHA256_HEX_RE.match(sha):
+            raise ValueError(
+                f"Invalid --artifact-ref '{item}': artifact_id (1-128 chars) and 64-hex sha256 required"
+            )
+        parsed.append({"artifact_id": artifact_id, "sha256": sha})
+    return parsed
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    target_arg = (getattr(args, "target", None) or "").strip()
+    api_url, node_id, node_key, state_dir = get_config(require_node_id=not bool(target_arg))
+    target = target_arg or node_id
+    if not target or "/" in target or "\\" in target or any(ord(ch) <= 32 for ch in target):
+        sys.stderr.write(json.dumps({"error": "invalid_wake_target", "target": target}) + "\n")
+        return 2
+
+    wake_mode = getattr(args, "wake_mode", None)
+    origin_surface = getattr(args, "origin_surface", None)
+    scope = getattr(args, "scope", None)
+    if origin_surface is not None and not _ORIGIN_SURFACE_RE.match(origin_surface):
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "error": "invalid_origin_surface",
+                    "detail": "--origin-surface must match ^[a-z0-9][a-z0-9_.-]{0,31}$",
+                }
+            )
+            + "\n"
+        )
+        return 2
+
+    params: Dict[str, str] = {}
+    if wake_mode:
+        params["wake_mode"] = wake_mode
+    if origin_surface:
+        params["origin_surface"] = origin_surface
+    if scope:
+        params["scope"] = scope
+
+    encoded_target = urllib.parse.quote(target, safe="@_-")
+    url = f"{api_url}/v1/wake/{encoded_target}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+
+    no_etag = bool(getattr(args, "no_etag", False))
+    print_on_304 = bool(getattr(args, "print_on_304", False))
+
+    store = WakeStateStore(state_dir, target, scope=scope)
+    try:
+        cached = store.read()
+        cached_etag = None if no_etag else (cached.get("etag") or None)
+        extra_headers = {"If-None-Match": cached_etag} if cached_etag else None
+
+        status, resp, resp_headers = http_json_with_headers(
+            "GET",
+            url,
+            node_key=node_key,
+            extra_headers=extra_headers,
+            retry_on_timeout=True,
+        )
+        resp_etag = _get_header_ci(resp_headers, "ETag")
+
+        if status == 304:
+            updated = dict(cached)
+            if resp_etag:
+                updated["etag"] = resp_etag
+            updated["target"] = target
+            if scope:
+                updated["scope"] = scope
+            updated["last_checked_at"] = _now_utc_iso()
+            store.write_atomic(updated)
+            if print_on_304:
+                print(
+                    json.dumps(
+                        {
+                            "not_modified": True,
+                            "target": target,
+                            "etag": updated.get("etag"),
+                            "epoch": updated.get("epoch"),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            return 0
+
+        if status == 200:
+            new_cache: Dict[str, Any] = {
+                "target": target,
+                "etag": resp_etag,
+                "epoch": resp.get("epoch"),
+                "updated_at": resp.get("updated_at"),
+                "pending_count": resp.get("pending_count"),
+                "resolved_as": resp.get("resolved_as"),
+                "last_checked_at": _now_utc_iso(),
+            }
+            if scope:
+                new_cache["scope"] = scope
+            store.write_atomic(new_cache)
+            out = dict(resp)
+            if resp_etag:
+                out["etag"] = resp_etag
+            print(json.dumps(redact_for_stdout(out), ensure_ascii=False))
+            return 0
+
+        sys.stderr.write(
+            json.dumps({"error": "wake_failed", "status": status, "detail": resp}, ensure_ascii=False)
+            + "\n"
+        )
+        return 1
+    finally:
+        store.close()
+
+
+def cmd_msg_send(args: argparse.Namespace) -> int:
+    api_url, node_id, node_key, _ = get_config(require_node_id=False)
+
+    kind = args.kind
+    summary = (args.summary or "").strip()
+    if not summary or len(summary) > 500:
+        sys.stderr.write(
+            json.dumps({"error": "invalid_summary", "detail": "--summary must be 1..500 characters"})
+            + "\n"
+        )
+        return 2
+
+    to_node = (getattr(args, "to_node", None) or "").strip() or None
+    reply_to_id = (getattr(args, "reply_to_id", None) or "").strip() or None
+    thread_id = (getattr(args, "thread_id", None) or "").strip() or None
+    workstream_id = (getattr(args, "workstream_id", None) or "").strip() or None
+    mission_id = (getattr(args, "mission_id", None) or "").strip() or None
+    task_id = (getattr(args, "task_id", None) or "").strip() or None
+
+    if to_node and not _NODE_MAILBOX_RE.match(to_node):
+        sys.stderr.write(
+            json.dumps({"error": "invalid_to_node", "detail": "--to-node must be @operator or a node id"})
+            + "\n"
+        )
+        return 2
+    if reply_to_id and not _ID_SLUG_RE.match(reply_to_id):
+        sys.stderr.write(
+            json.dumps({"error": "invalid_reply_to_id", "detail": "--reply-to-id must be a valid IdSlug"})
+            + "\n"
+        )
+        return 2
+    if thread_id and not _ID_SLUG_RE.match(thread_id):
+        sys.stderr.write(
+            json.dumps({"error": "invalid_thread_id", "detail": "--thread-id must be a valid IdSlug"})
+            + "\n"
+        )
+        return 2
+
+    payload: Dict[str, Any] = {}
+    payload_file = getattr(args, "payload_file", None)
+    payload_json = getattr(args, "payload_json", None)
+    if payload_file is not None or payload_json is not None:
+        raw_payload = (
+            Path(payload_file).read_text(encoding="utf-8")
+            if payload_file is not None
+            else payload_json
+        )
+        try:
+            parsed_payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(json.dumps({"error": "invalid_payload_json", "detail": str(exc)}) + "\n")
+            return 2
+        if not isinstance(parsed_payload, dict):
+            sys.stderr.write(
+                json.dumps({"error": "invalid_payload_json", "detail": "Payload must be a JSON object"})
+                + "\n"
+            )
+            return 2
+        payload = parsed_payload
+
+    decision_arg = getattr(args, "decision", None)
+    if decision_arg is not None:
+        if "decision" in payload and payload["decision"] != decision_arg:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "error": "conflicting_decision",
+                        "detail": "--decision conflicts with payload.decision",
+                    }
+                )
+                + "\n"
+            )
+            return 2
+        payload["decision"] = decision_arg
+
+    note_arg = getattr(args, "note", None)
+    if note_arg is not None:
+        if "note" in payload and payload["note"] != note_arg:
+            sys.stderr.write(
+                json.dumps({"error": "conflicting_note", "detail": "--note conflicts with payload.note"})
+                + "\n"
+            )
+            return 2
+        payload["note"] = note_arg
+
+    if kind == "DECISION":
+        if not reply_to_id:
+            sys.stderr.write(
+                json.dumps({"error": "missing_reply_to_id", "detail": "--reply-to-id is required for DECISION"})
+                + "\n"
+            )
+            return 2
+        dec_val = payload.get("decision")
+        if not isinstance(dec_val, str) or dec_val not in NODE_DECISION_VALUES:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "error": "missing_decision",
+                        "detail": "DECISION requires --decision or payload.decision in approve|reject|answer",
+                    }
+                )
+                + "\n"
+            )
+            return 2
+    elif not to_node:
+        sys.stderr.write(
+            json.dumps({"error": "missing_to_node", "detail": "--to-node is required for non-DECISION kinds"})
+            + "\n"
+        )
+        return 2
+
+    try:
+        artifact_refs = _parse_artifact_refs(getattr(args, "artifact_ref", None))
+    except ValueError as exc:
+        sys.stderr.write(json.dumps({"error": "invalid_artifact_ref", "detail": str(exc)}) + "\n")
+        return 2
+
+    # Pre-flight UTF-8 payload size check matching Worker JSON.stringify(payload)
+    payload_bytes = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if payload_bytes > NODE_MESSAGE_MAX_PAYLOAD_BYTES:
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "error": "payload_too_large_local",
+                    "payload_bytes": payload_bytes,
+                    "max_bytes": NODE_MESSAGE_MAX_PAYLOAD_BYTES,
+                    "hint": "Upload large content with upload-artifact and pass --artifact-ref <artifact_id>:<sha256>",
+                }
+            )
+            + "\n"
+        )
+        return 2
+
+    idem_key = (getattr(args, "idempotency_key", None) or "").strip() or _generate_idempotency_key(node_id)
+    if not _ID_SLUG_RE.match(idem_key):
+        sys.stderr.write(
+            json.dumps({"error": "invalid_idempotency_key", "detail": "--idempotency-key must match IdSlug"})
+            + "\n"
+        )
+        return 2
+
+    body: Dict[str, Any] = {
+        "project_id": args.project_id,
+        "kind": kind,
+        "idempotency_key": idem_key,
+        "summary": summary,
+        "payload": payload,
+    }
+    if workstream_id:
+        body["workstream_id"] = workstream_id
+    if to_node:
+        body["to_node"] = to_node
+    if thread_id:
+        body["thread_id"] = thread_id
+    if reply_to_id:
+        body["reply_to_id"] = reply_to_id
+    if mission_id:
+        body["mission_id"] = mission_id
+    if task_id:
+        body["task_id"] = task_id
+    if artifact_refs:
+        body["artifact_refs"] = artifact_refs
+
+    # Safe to retry once on initial timeout because idempotency_key is always attached.
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/node-messages",
+        node_key=node_key,
+        body=body,
+        retry_on_timeout=True,
+    )
+    if status in (200, 201):
+        print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+        return 0
+    sys.stderr.write(
+        json.dumps({"error": "msg_send_failed", "status": status, "detail": resp}, ensure_ascii=False)
+        + "\n"
+    )
+    return 1
+
+
+def cmd_msg_inbox(args: argparse.Namespace) -> int:
+    api_url, _, node_key, _ = get_config(require_node_id=False)
+    params: Dict[str, str] = {}
+    if getattr(args, "state", None):
+        params["state"] = args.state
+    if getattr(args, "kind", None):
+        params["kind"] = args.kind
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        if limit < 1 or limit > 100:
+            sys.stderr.write(json.dumps({"error": "invalid_limit", "detail": "--limit must be 1..100"}) + "\n")
+            return 2
+        params["limit"] = str(limit)
+    if getattr(args, "cursor", None):
+        params["cursor"] = args.cursor
+    target_node = (getattr(args, "node_id", None) or "").strip() or None
+    if target_node:
+        if not _NODE_MAILBOX_RE.match(target_node):
+            sys.stderr.write(
+                json.dumps({"error": "invalid_node_id", "detail": "--node-id must be @operator or a node id"})
+                + "\n"
+            )
+            return 2
+        params["node_id"] = target_node
+
+    url = f"{api_url}/v1/node-messages/inbox"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    status, resp = http_json("GET", url, node_key=node_key, retry_on_timeout=True)
+    if status != 200:
+        sys.stderr.write(
+            json.dumps({"error": "msg_inbox_failed", "status": status, "detail": resp}, ensure_ascii=False)
+            + "\n"
+        )
+        return 1
+    print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+    return 0
+
+
+def cmd_msg_ack(args: argparse.Namespace) -> int:
+    api_url, _, node_key, _ = get_config(require_node_id=False)
+    msg_id = (args.message_id or "").strip()
+    if not msg_id or "/" in msg_id or "\\" in msg_id or any(ord(ch) <= 32 for ch in msg_id):
+        sys.stderr.write(json.dumps({"error": "invalid_message_id"}) + "\n")
+        return 2
+    encoded = urllib.parse.quote(msg_id, safe="")
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/node-messages/{encoded}/ack",
+        node_key=node_key,
+        body={},
+        retry_on_timeout=True,
+    )
+    if status != 200:
+        sys.stderr.write(
+            json.dumps({"error": "msg_ack_failed", "status": status, "detail": resp}, ensure_ascii=False)
+            + "\n"
+        )
+        return 1
+    print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+    return 0
+
+
+def cmd_msg_revoke(args: argparse.Namespace) -> int:
+    api_url, _, node_key, _ = get_config(require_node_id=False)
+    msg_id = (args.message_id or "").strip()
+    if not msg_id or "/" in msg_id or "\\" in msg_id or any(ord(ch) <= 32 for ch in msg_id):
+        sys.stderr.write(json.dumps({"error": "invalid_message_id"}) + "\n")
+        return 2
+    reason = (args.reason or "").strip()
+    if not reason or len(reason) > 500:
+        sys.stderr.write(
+            json.dumps({"error": "invalid_reason", "detail": "--reason must be 1..500 characters"})
+            + "\n"
+        )
+        return 2
+    encoded = urllib.parse.quote(msg_id, safe="")
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/node-messages/{encoded}/revoke",
+        node_key=node_key,
+        body={"reason": reason},
+        retry_on_timeout=False,
+    )
+    if status != 200:
+        sys.stderr.write(
+            json.dumps({"error": "msg_revoke_failed", "status": status, "detail": resp}, ensure_ascii=False)
+            + "\n"
+        )
+        return 1
+    print(json.dumps(redact_for_stdout(resp), ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="MuseHub Node Helper v5.5.5")
+    p = argparse.ArgumentParser(description=f"MuseHub Node Helper v{HELPER_VERSION}")
     sub = p.add_subparsers(dest="command", required=True)
 
     clm = sub.add_parser("claim", help="Reconcile pending submission and claim next task")
     clm.add_argument("--on-task-cmd", default=None, help="Optional shell command to invoke with task JSON on stdin when HTTP 200")
+    clm.add_argument("--task-timeout", type=float, default=None, help="Optional timeout in seconds for --on-task-cmd")
+    clm.add_argument("--task-id", default=None, help="Opt-in strict claim: specific task ID (requires --expected-context-hash)")
+    clm.add_argument("--expected-context-hash", default=None, help="Opt-in strict claim: expected 64-hex context_hash (requires --task-id)")
+
+    wk = sub.add_parser("wake", help="Poll selective wake endpoint with local ETag/304 cache")
+    wk.add_argument("--target", default=None, help="Wake target node_id, @operator, or role (default: MUSEHUB_NODE_ID)")
+    wk.add_argument("--wake-mode", choices=list(WAKE_MODES), default=None)
+    wk.add_argument("--origin-surface", default=None, help="Origin surface slug (^[a-z0-9][a-z0-9_.-]{0,31}$)")
+    wk.add_argument("--scope", choices=list(WAKE_SCOPES), default=None)
+    wk.add_argument("--no-etag", action="store_true", help="Skip cached If-None-Match header to force HTTP 200")
+    wk.add_argument("--print-on-304", action="store_true", help="Print JSON summary instead of silent 0-byte stdout on HTTP 304")
+
+    msnd = sub.add_parser("msg-send", help="Send a structured message via /v1/node-messages")
+    msnd.add_argument("--project-id", required=True)
+    msnd.add_argument("--kind", required=True, choices=list(NODE_MESSAGE_KINDS))
+    msnd.add_argument("--summary", required=True, help="Compact message summary (1..500 chars)")
+    msnd.add_argument("--to-node", default=None, help="Recipient node ID or @operator (required unless kind=DECISION)")
+    msnd.add_argument("--reply-to-id", default=None, help="Message ID being replied to (required for kind=DECISION)")
+    msnd.add_argument("--thread-id", default=None)
+    msnd.add_argument("--workstream-id", default=None)
+    msnd.add_argument("--mission-id", default=None)
+    msnd.add_argument("--task-id", default=None)
+    msnd.add_argument("--idempotency-key", default=None, help="Optional IdSlug; auto-generated if omitted")
+    msnd_p = msnd.add_mutually_exclusive_group()
+    msnd_p.add_argument("--payload-json", default=None, help="JSON object payload (<= 4096 UTF-8 bytes)")
+    msnd_p.add_argument("--payload-file", default=None, help="Path to JSON object payload file (<= 4096 UTF-8 bytes)")
+    msnd.add_argument("--decision", choices=list(NODE_DECISION_VALUES), default=None, help="Shortcut to set payload.decision")
+    msnd.add_argument("--note", default=None, help="Shortcut to set payload.note")
+    msnd.add_argument("--artifact-ref", action="append", default=None, help="Repeatable '<artifact_id>:<64-hex-sha256>' (max 10)")
+
+    minb = sub.add_parser("msg-inbox", help="List messages in /v1/node-messages/inbox")
+    minb.add_argument("--state", choices=list(NODE_MESSAGE_STATES), default=None)
+    minb.add_argument("--kind", choices=list(NODE_MESSAGE_KINDS), default=None)
+    minb.add_argument("--limit", type=int, default=50)
+    minb.add_argument("--cursor", default=None)
+    minb.add_argument("--node-id", default=None, help="Optional mailbox node_id filter (e.g. @operator)")
+
+    mack = sub.add_parser("msg-ack", help="Acknowledge a message via /v1/node-messages/:id/ack")
+    mack.add_argument("--message-id", required=True)
+
+    mrev = sub.add_parser("msg-revoke", help="Revoke a pending message via /v1/node-messages/:id/revoke")
+    mrev.add_argument("--message-id", required=True)
+    mrev.add_argument("--reason", required=True, help="Revocation reason (1..500 chars)")
 
     nhb = sub.add_parser("node-heartbeat", help="Send node liveness heartbeat without claiming tasks")
     nhb.add_argument("--quota-state", choices=["ok", "low", "cooldown"])
@@ -1151,6 +1802,11 @@ def main() -> int:
     args = parser.parse_args()
     dispatch = {
         "claim": cmd_claim,
+        "wake": cmd_wake,
+        "msg-send": cmd_msg_send,
+        "msg-inbox": cmd_msg_inbox,
+        "msg-ack": cmd_msg_ack,
+        "msg-revoke": cmd_msg_revoke,
         "node-heartbeat": cmd_node_heartbeat,
         "heartbeat": cmd_heartbeat,
         "complete": cmd_complete,

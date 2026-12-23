@@ -266,7 +266,7 @@ class HelperRegressionTest(unittest.TestCase):
             ):
                 rc = musehub_helper.cmd_node_heartbeat(argparse.Namespace(quota_state=None))
             self.assertEqual(rc, 0)
-            self.assertEqual(captured["body"]["helper_version"], "5.7.0")
+            self.assertEqual(captured["body"]["helper_version"], "5.8.0")
             expected_sha = hashlib.sha256((HELPER_DIR / "musehub_helper.py").read_bytes()).hexdigest()
             self.assertEqual(captured["body"]["helper_sha256"], expected_sha)
 
