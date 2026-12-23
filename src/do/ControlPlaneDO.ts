@@ -2,17 +2,25 @@ import { DurableObject } from "cloudflare:workers";
 import {
   QaResultSchema,
   addSecondsRfc3339,
+  canonicalJsonStringify,
   isActionableTaskEvent,
   nowRfc3339,
   parseRfc3339Ms,
   redactSecrets,
+  sha256Hex,
   toRfc3339Utc,
   validateSharedSkillSanitization,
+  OPERATOR_MAILBOX,
+  NODE_MESSAGE_MAX_AUTO_TURNS,
+  NODE_MESSAGE_MAX_PAYLOAD_BYTES,
+  NODE_MESSAGE_ACKED_TTL_SECS,
   type NodeRole,
+  type SendNodeMessageInput,
 } from "@musehub/protocol";
 import { generateApiKey, generateOpaqueToken, uint8ArrayToBase64 } from "../crypto.js";
 import type { AuthPrincipal, Env, RoutineMetricDelta } from "../types.js";
 import {
+  bumpNodeWakeEpochSync,
   bumpWakeEpochSync,
   computeRuntimeCapIso,
   currentBucketHour,
@@ -25,6 +33,7 @@ import {
   uid,
 } from "./dbHelpers.js";
 import { CONTROL_PLANE_SCHEMA_SQL } from "./schema.js";
+import { T02_SCHEMA_SQL } from "./schemaT02.js";
 
 export interface DoHttpResult {
   status: number;
@@ -94,6 +103,46 @@ const ALARM_BATCH_LIMIT = 25;
 const METRICS_FLUSH_EVENT_THRESHOLD = 100;
 const METRICS_FLUSH_INTERVAL_MS = 60_000;
 
+type NodeMessageRow = {
+  id: string;
+  thread_id: string;
+  seq: number;
+  project_id: string;
+  workstream_id: string;
+  mission_id: string | null;
+  task_id: string | null;
+  approval_id: string | null;
+  reply_to_id: string | null;
+  from_node: string;
+  from_role: string;
+  to_node: string;
+  kind: string;
+  idempotency_key: string;
+  summary: string;
+  payload_json: string;
+  artifact_refs_json: string;
+  sha256: string;
+  state: string;
+  created_at: string;
+  acked_at: string | null;
+  acked_by: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  revoke_reason: string | null;
+};
+
+function matchesIfNoneMatch(ifNoneMatch: string | null | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  for (const part of ifNoneMatch.split(",")) {
+    let token = part.trim();
+    if (!token) continue;
+    if (token === "*") return true;
+    if (token.startsWith("W/")) token = token.slice(2).trim();
+    if (token === etag) return true;
+  }
+  return false;
+}
+
 export class ControlPlaneDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private metricsBuffer = new Map<string, RoutineMetricDelta>();
@@ -106,6 +155,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(CONTROL_PLANE_SCHEMA_SQL);
       this.migrateSchemaSync();
+      this.migrateT02Sync();
       this.ensureDefaultWakeEpochsSync();
       this.ctx.storage.transactionSync(() => {
         this.reconcileOverdueItemsSync();
@@ -507,6 +557,31 @@ export class ControlPlaneDO extends DurableObject<Env> {
     }
   }
 
+  private migrateT02Sync(): void {
+    this.sql.exec(T02_SCHEMA_SQL);
+    const nodeCols = this.sql.exec<{ name: string }>(`PRAGMA table_info(nodes)`).toArray().map((c) => c.name);
+    if (!nodeCols.includes("wake_mode")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN wake_mode TEXT;`);
+    if (!nodeCols.includes("wake_origin_surface")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN wake_origin_surface TEXT;`);
+    if (!nodeCols.includes("last_wake_attempt_at")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN last_wake_attempt_at TEXT;`);
+    if (!nodeCols.includes("last_inbox_poll_at")) this.sql.exec(`ALTER TABLE nodes ADD COLUMN last_inbox_poll_at TEXT;`);
+  }
+
+  // Pembersihan hanya untuk pesan 'acked' > 14 hari dan wake_attempts > 14 hari.
+  // 'pending' dan 'revoked' TIDAK pernah dihapus di sini.
+  private cleanupNodeMessagesSync(nowIso = nowRfc3339()): boolean {
+    const cutoff = addSecondsRfc3339(nowIso, -14 * 86400);
+    const del = this.sql.exec(
+      `DELETE FROM node_messages WHERE id IN (
+         SELECT id FROM node_messages WHERE state = 'acked' AND acked_at IS NOT NULL AND acked_at <= ? ORDER BY acked_at ASC LIMIT 100)`,
+      cutoff
+    );
+    this.sql.exec(
+      `DELETE FROM wake_attempts WHERE id IN (SELECT id FROM wake_attempts WHERE created_at <= ? ORDER BY created_at ASC LIMIT 100)`,
+      cutoff
+    );
+    return del.rowsWritten >= 100;
+  }
+
   private bufferRoutineMetric(
     nodeId: string,
     field: keyof RoutineMetricDelta,
@@ -865,6 +940,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
       .toArray()[0];
     if (nextOutbox) candidatesMs.push(parseRfc3339Ms(nextOutbox.next_retry_at));
 
+    const nextAcked = this.sql
+      .exec<{ acked_at: string }>(`SELECT acked_at FROM node_messages WHERE state = 'acked' AND acked_at IS NOT NULL ORDER BY acked_at ASC LIMIT 1`)
+      .toArray()[0];
+    if (nextAcked) candidatesMs.push(parseRfc3339Ms(addSecondsRfc3339(nextAcked.acked_at, 14 * 86400)));
+
     if (this.metricsBuffer.size > 0) {
       candidatesMs.push(this.metricsLastFlushMs + METRICS_FLUSH_INTERVAL_MS);
     }
@@ -881,7 +961,8 @@ export class ControlPlaneDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       const hasMore = this.reconcileOverdueItemsSync();
-      this.recomputeNextAlarmSync(hasMore);
+      const moreCleanup = this.cleanupNodeMessagesSync();
+      this.recomputeNextAlarmSync(hasMore || moreCleanup);
     });
     await this.processVectorOutboxOnce();
   }
@@ -3377,6 +3458,120 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
+  async getWake(
+    principal: AuthPrincipal,
+    id: string,
+    query: { wake_mode?: "hook" | "cron" | "manual"; origin_surface?: string; scope?: "node" | "role" } = {},
+    ifNoneMatch?: string | null
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      let nodeModeId: string | null = null;
+
+      if (id === OPERATOR_MAILBOX) {
+        if (principal.kind !== "operator") {
+          return { status: 403, body: { error: "OPERATOR_AUTH_REQUIRED" } };
+        }
+        nodeModeId = id;
+      } else if (query.scope !== "role") {
+        const nodeRow = this.sql
+          .exec<{ id: string }>(`SELECT id FROM nodes WHERE id = ? LIMIT 1`, id)
+          .toArray()[0];
+        if (nodeRow) {
+          if (principal.kind === "node" && principal.nodeId !== id) {
+            return { status: 403, body: { error: "NODE_ID_MISMATCH" } };
+          }
+          nodeModeId = id;
+        }
+      }
+
+      if (nodeModeId !== null) {
+        const wakeRow = this.sql
+          .exec<{ epoch: number; last_kind: string | null; updated_at: string }>(
+            `SELECT epoch, last_kind, updated_at FROM node_wake_epochs WHERE node_id = ? LIMIT 1`,
+            nodeModeId
+          )
+          .toArray()[0];
+        const epoch = wakeRow?.epoch ?? 0;
+        const updatedAt = wakeRow?.updated_at ?? nowIso;
+        const lastKind = wakeRow?.last_kind ?? null;
+        const pendingRow = this.sql
+          .exec<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM node_messages WHERE to_node = ? AND state = 'pending'`,
+            nodeModeId
+          )
+          .toArray()[0];
+        const pendingCount = pendingRow?.count ?? 0;
+        const etag = `"wake-node-${nodeModeId}-${epoch}"`;
+        const notModified = matchesIfNoneMatch(ifNoneMatch, etag);
+
+        if (principal.kind === "node" && principal.nodeId === nodeModeId) {
+          const nodeStored = this.sql
+            .exec<{ wake_mode: string | null; wake_origin_surface: string | null }>(
+              `SELECT wake_mode, wake_origin_surface FROM nodes WHERE id = ? LIMIT 1`,
+              nodeModeId
+            )
+            .toArray()[0];
+          const wakeMode = query.wake_mode ?? "manual";
+          const originSurface = query.origin_surface ?? "unspecified";
+          const modeChanged =
+            wakeMode !== (nodeStored?.wake_mode ?? "manual") ||
+            originSurface !== (nodeStored?.wake_origin_surface ?? "unspecified");
+          this.sql.exec(
+            `UPDATE nodes SET wake_mode = ?, wake_origin_surface = ?, last_wake_attempt_at = ? WHERE id = ?`,
+            wakeMode,
+            originSurface,
+            nowIso,
+            nodeModeId
+          );
+          if (!notModified || modeChanged) {
+            this.sql.exec(
+              `INSERT INTO wake_attempts (id, node_id, wake_mode, origin_surface, outcome, epoch, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              uid("wka"),
+              nodeModeId,
+              wakeMode,
+              originSurface,
+              notModified ? "not_modified" : "changed",
+              epoch,
+              nowIso
+            );
+          }
+        }
+
+        if (notModified) {
+          return { status: 304, body: null, headers: { ETag: etag } };
+        }
+        return {
+          status: 200,
+          body: {
+            node_id: nodeModeId,
+            epoch,
+            updated_at: updatedAt,
+            last_kind: lastKind,
+            pending_count: pendingCount,
+            resolved_as: "node",
+          },
+          headers: { ETag: etag },
+        };
+      }
+
+      const roleRow = this.sql
+        .exec<{ epoch: number; updated_at: string }>(`SELECT epoch, updated_at FROM wake_epochs WHERE role = ? LIMIT 1`, id)
+        .toArray()[0];
+      const wake = roleRow ?? { epoch: 1, updated_at: nowIso };
+      const etag = `"wake-${id}-${wake.epoch}"`;
+      if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+        return { status: 304, body: null, headers: { ETag: etag } };
+      }
+      return {
+        status: 200,
+        body: { role: id, epoch: wake.epoch, updated_at: wake.updated_at },
+        headers: { ETag: etag },
+      };
+    });
+  }
+
   async listNodes(principal: AuthPrincipal): Promise<DoHttpResult> {
     if (principal.kind === "node" && principal.role !== "planner") {
       return { status: 403, body: { error: "PLANNER_OR_OPERATOR_REQUIRED" } };
@@ -4104,6 +4299,566 @@ export class ControlPlaneDO extends DurableObject<Env> {
       ).toArray().map((row) => ({ ...row, efficiency_delta: safeJsonParse<Record<string, any>>(row.efficiency_delta_json, {}) }));
       const recentQaReviews = this.sql.exec<Record<string, any>>(`SELECT * FROM task_qa_reviews ORDER BY created_at DESC LIMIT 20`).toArray();
       return { status: 200, body: { pending_approvals: pendingApprovals, pending_optimization_proposals: pendingProposals, recent_qa_reviews: recentQaReviews } };
+    });
+  }
+
+  // ==================== NODE MESSAGES ====================
+
+  private projectNodeMessage(row: NodeMessageRow): Record<string, unknown> {
+    return {
+      id: row.id,
+      thread_id: row.thread_id,
+      seq: row.seq,
+      project_id: row.project_id,
+      workstream_id: row.workstream_id,
+      mission_id: row.mission_id ?? null,
+      task_id: row.task_id ?? null,
+      approval_id: row.approval_id ?? null,
+      reply_to_id: row.reply_to_id ?? null,
+      from_node: row.from_node,
+      from_role: row.from_role,
+      to_node: row.to_node,
+      kind: row.kind,
+      summary: row.summary,
+      payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
+      artifact_refs: safeJsonParse<Array<{ artifact_id: string; sha256: string }>>(row.artifact_refs_json, []),
+      sha256: row.sha256,
+      state: row.state,
+      created_at: row.created_at,
+      acked_at: row.acked_at ?? null,
+      acked_by: row.acked_by ?? null,
+      revoked_at: row.revoked_at ?? null,
+      revoked_by: row.revoked_by ?? null,
+      revoke_reason: row.revoke_reason ?? null,
+    };
+  }
+
+  private insertNodeMessageSync(params: {
+    id: string;
+    threadId: string;
+    seq: number;
+    projectId: string;
+    workstreamId: string;
+    missionId: string | null;
+    taskId: string | null;
+    approvalId: string | null;
+    replyToId: string | null;
+    fromNode: string;
+    fromRole: string;
+    toNode: string;
+    kind: string;
+    idempotencyKey: string;
+    summary: string;
+    payload: Record<string, unknown>;
+    artifactRefs: Array<{ artifact_id: string; sha256: string }>;
+    sha256: string;
+    createdAt: string;
+  }): boolean {
+    this.sql.exec(
+      `INSERT INTO node_messages (
+         id, thread_id, seq, project_id, workstream_id, mission_id, task_id, approval_id, reply_to_id,
+         from_node, from_role, to_node, kind, idempotency_key, summary, payload_json, artifact_refs_json,
+         sha256, state, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      params.id,
+      params.threadId,
+      params.seq,
+      params.projectId,
+      params.workstreamId,
+      params.missionId,
+      params.taskId,
+      params.approvalId,
+      params.replyToId,
+      params.fromNode,
+      params.fromRole,
+      params.toNode,
+      params.kind,
+      params.idempotencyKey,
+      params.summary,
+      JSON.stringify(params.payload ?? {}),
+      JSON.stringify(params.artifactRefs ?? []),
+      params.sha256,
+      params.createdAt
+    );
+    if (params.kind !== "PROGRESS" && params.toNode !== "system") {
+      bumpNodeWakeEpochSync(this.sql, params.toNode, params.id, params.kind, params.createdAt);
+      return true;
+    }
+    return false;
+  }
+
+  async sendNodeMessage(principal: AuthPrincipal, input: SendNodeMessageInput): Promise<DoHttpResult> {
+    const fromNode = principal.kind === "operator" ? OPERATOR_MAILBOX : principal.nodeId;
+    const fromRole = principal.kind === "operator" ? "operator" : principal.role;
+    const workstreamId = input.workstream_id ?? input.project_id;
+    const contentSha = await sha256Hex(
+      canonicalJsonStringify({
+        project_id: input.project_id,
+        workstream_id: workstreamId,
+        to_node: input.to_node ?? null,
+        kind: input.kind,
+        reply_to_id: input.reply_to_id ?? null,
+        mission_id: input.mission_id ?? null,
+        task_id: input.task_id ?? null,
+        summary: input.summary,
+        payload: input.payload,
+        artifact_refs: input.artifact_refs,
+      })
+    );
+
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const actorId = principal.kind === "operator" ? principal.operatorId : principal.nodeId;
+
+      if (principal.kind === "operator") {
+        const proj = this.sql
+          .exec<{ id: string }>(`SELECT id FROM projects WHERE id = ? LIMIT 1`, input.project_id)
+          .toArray()[0];
+        if (!proj) {
+          return { status: 404, body: { error: "PROJECT_NOT_FOUND" } };
+        }
+      } else if (!this.assertProjectMemberSync(principal, input.project_id)) {
+        return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
+      }
+
+      if (workstreamId !== input.project_id) {
+        return { status: 422, body: { error: "WORKSTREAM_MISMATCH" } };
+      }
+
+      const existing = this.sql
+        .exec<NodeMessageRow>(
+          `SELECT * FROM node_messages WHERE from_node = ? AND idempotency_key = ? LIMIT 1`,
+          fromNode,
+          input.idempotency_key
+        )
+        .toArray()[0];
+      if (existing) {
+        if (existing.sha256 === contentSha) {
+          return {
+            status: 200,
+            body: { message: this.projectNodeMessage(existing), idempotent_replay: true },
+          };
+        }
+        return { status: 409, body: { error: "IDEMPOTENCY_CONFLICT" } };
+      }
+
+      let toNode: string | null = input.to_node ?? null;
+      let threadId: string | null = input.thread_id ?? null;
+      let replyTarget: NodeMessageRow | null = null;
+      let autoAckTarget = false;
+      const decisionValue =
+        typeof (input.payload as Record<string, unknown>).decision === "string"
+          ? String((input.payload as Record<string, unknown>).decision)
+          : null;
+
+      if (input.kind === "ASSIGN") {
+        if (principal.kind === "node" && fromRole !== "planner") {
+          return { status: 403, body: { error: "KIND_NOT_ALLOWED_FOR_SENDER" } };
+        }
+      }
+
+      if (input.kind === "APPROVAL_REQ") {
+        if (principal.kind === "operator") {
+          return { status: 403, body: { error: "KIND_NOT_ALLOWED_FOR_SENDER" } };
+        }
+        if (toNode !== OPERATOR_MAILBOX) {
+          return { status: 422, body: { error: "APPROVAL_REQ_MUST_TARGET_OPERATOR" } };
+        }
+      }
+
+      if (input.kind === "DECISION") {
+        if (!input.reply_to_id) {
+          return { status: 400, body: { error: "VALIDATION_ERROR", details: { reply_to_id: "required" } } };
+        }
+        const target = this.sql
+          .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, input.reply_to_id)
+          .toArray()[0];
+        if (!target) {
+          return { status: 404, body: { error: "REPLY_TARGET_NOT_FOUND" } };
+        }
+        if (target.project_id !== input.project_id) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+        if (target.state === "revoked") {
+          return { status: 409, body: { error: "MESSAGE_REVOKED" } };
+        }
+        if (target.kind !== "APPROVAL_REQ" && target.kind !== "QUESTION") {
+          return { status: 422, body: { error: "DECISION_TARGET_INVALID" } };
+        }
+        if (target.state === "acked") {
+          return { status: 409, body: { error: "ALREADY_DECIDED" } };
+        }
+        if (target.kind === "APPROVAL_REQ") {
+          if (principal.kind !== "operator") {
+            return { status: 403, body: { error: "OPERATOR_AUTH_REQUIRED" } };
+          }
+          if (decisionValue === "answer" || !decisionValue) {
+            return { status: 422, body: { error: "DECISION_INVALID_FOR_TARGET" } };
+          }
+        } else {
+          if (principal.kind === "node" && target.to_node !== principal.nodeId) {
+            return { status: 403, body: { error: "KIND_NOT_ALLOWED_FOR_SENDER" } };
+          }
+          if (decisionValue !== "answer") {
+            return { status: 422, body: { error: "DECISION_INVALID_FOR_TARGET" } };
+          }
+        }
+        if (input.to_node && input.to_node !== target.from_node) {
+          return { status: 422, body: { error: "RECIPIENT_MISMATCH" } };
+        }
+        toNode = target.from_node;
+        if (input.thread_id && input.thread_id !== target.thread_id) {
+          return { status: 422, body: { error: "THREAD_MISMATCH" } };
+        }
+        threadId = target.thread_id;
+        replyTarget = target;
+        if (target.kind === "APPROVAL_REQ" && target.approval_id !== null) {
+          // T02-PHASE3-HOOK: wire decideApprovalSync here
+          return { status: 501, body: { error: "APPROVAL_GATE_HOOK_PENDING" } };
+        }
+        autoAckTarget = true;
+      } else if (input.reply_to_id) {
+        const target = this.sql
+          .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, input.reply_to_id)
+          .toArray()[0];
+        if (!target) {
+          return { status: 404, body: { error: "REPLY_TARGET_NOT_FOUND" } };
+        }
+        if (target.project_id !== input.project_id) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+        if (target.state === "revoked") {
+          return { status: 409, body: { error: "MESSAGE_REVOKED" } };
+        }
+        if (input.thread_id && input.thread_id !== target.thread_id) {
+          return { status: 422, body: { error: "THREAD_MISMATCH" } };
+        }
+        threadId = target.thread_id;
+        replyTarget = target;
+      }
+
+      if (!toNode) {
+        return { status: 400, body: { error: "VALIDATION_ERROR", details: { to_node: "required" } } };
+      }
+      if (toNode === fromNode) {
+        return { status: 422, body: { error: "SELF_MESSAGE_NOT_ALLOWED" } };
+      }
+      if (toNode !== OPERATOR_MAILBOX) {
+        const recipient = this.sql
+          .exec<{ id: string }>(
+            `SELECT n.id FROM nodes n
+             JOIN project_nodes pn ON pn.node_id = n.id
+             WHERE n.id = ? AND pn.project_id = ? LIMIT 1`,
+            toNode,
+            input.project_id
+          )
+          .toArray()[0];
+        if (!recipient) {
+          return { status: 404, body: { error: "RECIPIENT_NOT_FOUND" } };
+        }
+      }
+
+      if (input.mission_id) {
+        const mission = this.sql
+          .exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM missions WHERE id = ? LIMIT 1`, input.mission_id)
+          .toArray()[0];
+        if (!mission) {
+          return { status: 404, body: { error: "MISSION_NOT_FOUND" } };
+        }
+        if (mission.project_id !== input.project_id) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
+
+      if (input.task_id) {
+        const task = this.sql
+          .exec<{ id: string; project_id: string }>(`SELECT id, project_id FROM tasks WHERE id = ? LIMIT 1`, input.task_id)
+          .toArray()[0];
+        if (!task) {
+          return { status: 404, body: { error: "TASK_NOT_FOUND" } };
+        }
+        if (task.project_id !== input.project_id) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
+
+      if (!threadId) {
+        threadId = uid("thr");
+      } else if (!replyTarget) {
+        const threadRows = this.sql
+          .exec<{ project_id: string }>(`SELECT DISTINCT project_id FROM node_messages WHERE thread_id = ?`, threadId)
+          .toArray();
+        if (threadRows.length === 0) {
+          return { status: 404, body: { error: "THREAD_NOT_FOUND" } };
+        }
+        if (threadRows.some((r) => r.project_id !== input.project_id)) {
+          return { status: 422, body: { error: "CROSS_PROJECT_REFERENCE" } };
+        }
+      }
+      const resolvedThreadId = threadId;
+
+      if (input.kind === "QUESTION" || input.kind === "APPROVAL_REQ") {
+        const lastOpRow = this.sql
+          .exec<{ last_seq: number }>(
+            `SELECT COALESCE((SELECT MAX(seq) FROM node_messages WHERE thread_id = ? AND from_role = 'operator'), 0) AS last_seq`,
+            resolvedThreadId
+          )
+          .toArray()[0];
+        const lastOpSeq = lastOpRow?.last_seq ?? 0;
+        const cntRow = this.sql
+          .exec<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM node_messages
+             WHERE thread_id = ? AND seq > ? AND kind IN ('QUESTION','APPROVAL_REQ') AND state != 'revoked'`,
+            resolvedThreadId,
+            lastOpSeq
+          )
+          .toArray()[0];
+        const cnt = cntRow?.cnt ?? 0;
+        if (cnt >= NODE_MESSAGE_MAX_AUTO_TURNS) {
+          return {
+            status: 409,
+            body: {
+              error: "MAX_AUTO_TURNS_EXCEEDED",
+              max_auto_turns: NODE_MESSAGE_MAX_AUTO_TURNS,
+              escalate_to: "GAYUH",
+            },
+          };
+        }
+      }
+
+      const nextSeqRow = this.sql
+        .exec<{ next_seq: number }>(
+          `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM node_messages WHERE thread_id = ?`,
+          resolvedThreadId
+        )
+        .toArray()[0];
+      const seq = nextSeqRow?.next_seq ?? 1;
+      const id = uid("nmsg");
+
+      const bumped = this.insertNodeMessageSync({
+        id,
+        threadId: resolvedThreadId,
+        seq,
+        projectId: input.project_id,
+        workstreamId,
+        missionId: input.mission_id ?? null,
+        taskId: input.task_id ?? null,
+        approvalId: null,
+        replyToId: input.reply_to_id ?? null,
+        fromNode,
+        fromRole,
+        toNode,
+        kind: input.kind,
+        idempotencyKey: input.idempotency_key,
+        summary: input.summary,
+        payload: input.payload,
+        artifactRefs: input.artifact_refs,
+        sha256: contentSha,
+        createdAt: nowIso,
+      });
+
+      if (autoAckTarget && replyTarget) {
+        this.sql.exec(
+          `UPDATE node_messages SET state = 'acked', acked_at = ?, acked_by = ? WHERE id = ? AND state = 'pending'`,
+          nowIso,
+          actorId,
+          replyTarget.id
+        );
+      }
+
+      const row = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, id)
+        .toArray()[0]!;
+      return {
+        status: 201,
+        body: {
+          message: this.projectNodeMessage(row),
+          thread_id: resolvedThreadId,
+          wake: { to_node: toNode, bumped },
+        },
+      };
+    });
+  }
+
+  async getNodeInbox(
+    principal: AuthPrincipal,
+    query: { state?: string; kind?: string; limit?: number; cursor?: string; node_id?: string } = {}
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      let targetNodeId: string;
+      if (principal.kind === "node") {
+        if (query.node_id && query.node_id !== principal.nodeId) {
+          return { status: 403, body: { error: "NODE_ID_MISMATCH" } };
+        }
+        targetNodeId = principal.nodeId;
+        this.sql.exec(`UPDATE nodes SET last_inbox_poll_at = ? WHERE id = ?`, nowIso, principal.nodeId);
+      } else {
+        targetNodeId = query.node_id ?? OPERATOR_MAILBOX;
+        if (targetNodeId !== OPERATOR_MAILBOX) {
+          const exists = this.sql
+            .exec<{ id: string }>(`SELECT id FROM nodes WHERE id = ? LIMIT 1`, targetNodeId)
+            .toArray()[0];
+          if (!exists) {
+            return { status: 404, body: { error: "NODE_NOT_FOUND" } };
+          }
+        }
+      }
+
+      const cur = query.cursor ? decodeCursor(query.cursor) : null;
+      if (query.cursor && !cur) {
+        return { status: 400, body: { error: "INVALID_CURSOR" } };
+      }
+
+      const safeLimit = Math.min(Math.max(1, query.limit ?? 50), 100);
+      const conditions: string[] = ["to_node = ?"];
+      const args: unknown[] = [targetNodeId];
+      if (query.state) {
+        conditions.push("state = ?");
+        args.push(query.state);
+      }
+      if (query.kind) {
+        conditions.push("kind = ?");
+        args.push(query.kind);
+      }
+      if (principal.kind === "node") {
+        conditions.push(
+          "EXISTS (SELECT 1 FROM project_nodes pn WHERE pn.project_id = node_messages.project_id AND pn.node_id = ?)"
+        );
+        args.push(principal.nodeId);
+      }
+      if (cur) {
+        conditions.push("(created_at > ? OR (created_at = ? AND id > ?))");
+        args.push(cur.createdAt, cur.createdAt, cur.id);
+      }
+      args.push(safeLimit + 1);
+      const rows = this.sql
+        .exec<NodeMessageRow>(
+          `SELECT * FROM node_messages WHERE ${conditions.join(" AND ")} ORDER BY created_at ASC, id ASC LIMIT ?`,
+          ...args
+        )
+        .toArray();
+      const hasMore = rows.length > safeLimit;
+      const items = rows.slice(0, safeLimit).map((row) => this.projectNodeMessage(row));
+      const last = rows.slice(0, safeLimit)[safeLimit - 1];
+
+      const pendingConditions: string[] = ["to_node = ?", "state = 'pending'"];
+      const pendingArgs: unknown[] = [targetNodeId];
+      if (principal.kind === "node") {
+        pendingConditions.push(
+          "EXISTS (SELECT 1 FROM project_nodes pn WHERE pn.project_id = node_messages.project_id AND pn.node_id = ?)"
+        );
+        pendingArgs.push(principal.nodeId);
+      }
+      const pendingRow = this.sql
+        .exec<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM node_messages WHERE ${pendingConditions.join(" AND ")}`,
+          ...pendingArgs
+        )
+        .toArray()[0];
+      const pendingCount = pendingRow?.count ?? 0;
+
+      return {
+        status: 200,
+        body: {
+          items,
+          next_cursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
+          pending_count: pendingCount,
+        },
+      };
+    });
+  }
+
+  async ackNodeMessage(principal: AuthPrincipal, messageId: string): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const row = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, messageId)
+        .toArray()[0];
+      if (!row) {
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (!this.assertProjectMemberSync(principal, row.project_id)) {
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (principal.kind === "operator") {
+        if (row.to_node !== OPERATOR_MAILBOX) {
+          return { status: 403, body: { error: "NOT_RECIPIENT" } };
+        }
+      } else if (row.to_node !== principal.nodeId) {
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (row.state === "revoked") {
+        return { status: 409, body: { error: "MESSAGE_REVOKED" } };
+      }
+      if (row.state === "acked") {
+        return { status: 200, body: { message: this.projectNodeMessage(row), already_acked: true } };
+      }
+      if (row.kind === "APPROVAL_REQ") {
+        return { status: 409, body: { error: "APPROVAL_REQ_REQUIRES_DECISION" } };
+      }
+      const actorId = principal.kind === "operator" ? principal.operatorId : principal.nodeId;
+      this.sql.exec(
+        `UPDATE node_messages SET state = 'acked', acked_at = ?, acked_by = ? WHERE id = ?`,
+        nowIso,
+        actorId,
+        messageId
+      );
+      const updated = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, messageId)
+        .toArray()[0]!;
+      return { status: 200, body: { message: this.projectNodeMessage(updated) } };
+    });
+  }
+
+  async revokeNodeMessage(
+    principal: AuthPrincipal,
+    messageId: string,
+    reason: string
+  ): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const nowIso = nowRfc3339();
+      const row = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, messageId)
+        .toArray()[0];
+      if (!row) {
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (!this.assertProjectMemberSync(principal, row.project_id)) {
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (principal.kind === "node" && row.from_node !== principal.nodeId) {
+        if (row.to_node === principal.nodeId) {
+          return { status: 403, body: { error: "NOT_SENDER" } };
+        }
+        return { status: 404, body: { error: "MESSAGE_NOT_FOUND" } };
+      }
+      if (row.state === "revoked") {
+        return { status: 200, body: { message: this.projectNodeMessage(row), already_revoked: true } };
+      }
+      if (row.state === "acked") {
+        return { status: 409, body: { error: "MESSAGE_ALREADY_ACKED" } };
+      }
+      if (row.approval_id) {
+        const app = this.sql
+          .exec<{ status: string }>(`SELECT status FROM approvals WHERE id = ? LIMIT 1`, row.approval_id)
+          .toArray()[0];
+        if (app && app.status === "pending") {
+          return { status: 409, body: { error: "APPROVAL_GATE_PENDING" } };
+        }
+      }
+      const actorId = principal.kind === "operator" ? principal.operatorId : principal.nodeId;
+      this.sql.exec(
+        `UPDATE node_messages SET state = 'revoked', revoked_at = ?, revoked_by = ?, revoke_reason = ? WHERE id = ?`,
+        nowIso,
+        actorId,
+        reason,
+        messageId
+      );
+      const updated = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, messageId)
+        .toArray()[0]!;
+      return { status: 200, body: { message: this.projectNodeMessage(updated) } };
     });
   }
 
