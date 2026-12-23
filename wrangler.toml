@@ -27,3 +27,32 @@ index_name = "musehub-memory-v2"
 
 [ai]
 binding = "AI"
+
+# Staging terisolasi penuh dari produksi (Tiket #0.5).
+# Tanpa routes produksi, tanpa Vectorize, tanpa Cron Trigger.
+# Memory staging memakai fallback FTS5 agar index produksi tidak tersentuh.
+[env.staging]
+name = "musehub-server-staging"
+main = "src/worker.ts"
+compatibility_date = "2024-11-18"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[env.staging.vars]
+ARTIFACT_STORAGE_MODE = "r2"
+MEMORY_SEARCH_MODE = "fts5"
+VECTORIZE_INDEX_READY = "false"
+
+[env.staging.durable_objects]
+bindings = [
+  { name = "CONTROL_PLANE", class_name = "ControlPlaneDO" }
+]
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["ControlPlaneDO"]
+
+# Nama binding mengikuti kontrak kode saat ini (Env.ARTIFACTS_R2).
+[[env.staging.r2_buckets]]
+binding = "ARTIFACTS_R2"
+bucket_name = "musehub-artifacts-staging"
