@@ -167,7 +167,7 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
     expect(opIds).toContain(mB.mission_id);
   });
 
-  it("Item 3: getMission tidak membocorkan lease_token_hash atau hash internal", async () => {
+  it("Item 3: getMission membuang hanya lease_token_hash, kolom non-rahasia utuh", async () => {
     const e = await setupTwoProjects();
     const mission = await j(await api("/v1/missions", {
       method: "POST", key: e.operatorKey,
@@ -183,9 +183,13 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
     const task = body.tasks.find((t: any) => t.id === taskId);
     expect(task).toBeDefined();
     expect(task).not.toHaveProperty("lease_token_hash");
-    expect(task).not.toHaveProperty("context_hash");
-    expect(task).not.toHaveProperty("result_hash");
     expect(JSON.stringify(body)).not.toContain("lease_token_hash");
+    // Kolom non-rahasia tetap dikembalikan utuh (revisi audit WSL2).
+    expect(task).toHaveProperty("result_json");
+    expect(task).toHaveProperty("context_hash");
+    expect(task).toHaveProperty("result_hash");
+    expect(typeof task.context_hash).toBe("string");
+    expect(task.context_hash.length).toBeGreaterThan(0);
   });
 
   it("Item 4: memory governance dan referensi lintas project ditutup", async () => {
@@ -401,29 +405,49 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
   });
 
   it("Item 7: seed-mvp rate limit + schema strict, onError tersanitasi", async () => {
-    // Kegagalan bootstrap beruntun kena rate limit 429.
+    // Kegagalan bootstrap beruntun dari satu IP kena rate limit 429.
+    const attackerIp = "203.0.113.10";
     let lastStatus = 0;
     for (let i = 0; i < 11; i++) {
       const res = await SELF.fetch("https://example.com/v1/admin/seed-mvp", {
         method: "POST",
-        headers: { "X-Bootstrap-Token": "wrong-token", "Content-Type": "application/json" },
+        headers: { "X-Bootstrap-Token": "wrong-token", "Content-Type": "application/json", "CF-Connecting-IP": attackerIp },
         body: JSON.stringify({}),
       });
       lastStatus = res.status;
     }
     expect(lastStatus).toBe(429);
 
-    // Schema strict: field asing ditolak 400 walau token benar.
+    // Urutan rate limit sebelum token (revisi audit WSL2): token yang BENAR
+    // dari IP yang sudah ter-limit tetap ditolak 429 + Retry-After.
+    const correctButLimited = await SELF.fetch("https://example.com/v1/admin/seed-mvp", {
+      method: "POST",
+      headers: { "X-Bootstrap-Token": "test-bootstrap-token-32chars-minimum", "Content-Type": "application/json", "CF-Connecting-IP": attackerIp },
+      body: JSON.stringify({}),
+    });
+    expect(correctButLimited.status).toBe(429);
+    expect(correctButLimited.headers.get("Retry-After")).toBeTruthy();
+
+    // IP lain dengan token benar tetap lolos (201 = seed pertama berhasil).
+    const otherIp = await SELF.fetch("https://example.com/v1/admin/seed-mvp", {
+      method: "POST",
+      headers: { "X-Bootstrap-Token": "test-bootstrap-token-32chars-minimum", "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.20" },
+      body: JSON.stringify({}),
+    });
+    expect(otherIp.status).toBe(201);
+
+    // Schema strict: field asing ditolak 400 walau token benar (IP bersih).
     const strict = await SELF.fetch("https://example.com/v1/admin/seed-mvp", {
       method: "POST",
-      headers: { "X-Bootstrap-Token": "test-bootstrap-token-32chars-minimum", "Content-Type": "application/json" },
+      headers: { "X-Bootstrap-Token": "test-bootstrap-token-32chars-minimum", "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.30" },
       body: JSON.stringify({ project_token_budget: 1000, bogus_field: true }),
     });
     expect(strict.status).toBe(400);
 
-    // Payload sah tetap bisa seed.
-    const seeded = await seedMvp();
-    expect(seeded.projectId).toBe("prj_mvp_01");
+    // Seed dari IP lain di atas adalah seed sah yang dipakai lanjut.
+    const seededBody = await j(otherIp);
+    expect(seededBody.project_id).toBe("prj_mvp_01");
+    const seeded = { researchKey: seededBody.nodes["CTR-02"].api_key as string };
 
     // Error internal tidak membocorkan err.message ke klien.
     const brokenEnv = { ...env, CONTROL_PLANE: undefined } as any;

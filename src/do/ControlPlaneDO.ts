@@ -3888,12 +3888,17 @@ export class ControlPlaneDO extends DurableObject<Env> {
         if (!mem) return { status: 403, body: { error: "PROJECT_ACCESS_DENIED" } };
       }
       const tasks = this.sql.exec<Record<string, any>>(
-        `SELECT id, project_id, mission_id, run_id, parent_task_id, target_role, assigned_node_id,
-                status, side_effect_risk, priority, objective, required_skills_json, execution_method,
-                output_limit_words, token_budget, reserved_tokens, token_used, is_pilot, qa_status,
+        // Proyeksi eksplisit seluruh kolom non-rahasia tasks; satu-satunya
+        // kolom yang dibuang adalah lease_token_hash (hash kredensial lease).
+        `SELECT id, project_id, mission_id, run_id, parent_task_id, idempotency_key, protocol_version,
+                context_hash, allow_cache, cache_expires_at, target_role, failover_eligible,
+                assigned_node_id, status, side_effect_risk, priority, objective, context_json,
+                acceptance_json, constraints_json, required_skills_json, execution_method,
+                fallback_method, fallback_config_json, output_limit_words, token_budget,
+                max_token_budget, reserved_tokens, token_used, is_pilot, qa_status,
                 quality_score, lease_duration_secs, max_runtime_secs, timeout_secs, revision_count,
                 max_revisions, started_at, attempt_count, max_attempts, fencing_token, lease_expires_at,
-                available_at, deadline_at, created_at, updated_at
+                result_hash, result_json, available_at, deadline_at, created_at, updated_at
          FROM tasks WHERE mission_id = ? ORDER BY created_at ASC`, missionId
       ).toArray()
         .map((t) => ({ ...t, required_skills: safeJsonParse<string[]>(t.required_skills_json, []) }));

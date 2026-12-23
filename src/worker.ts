@@ -371,6 +371,14 @@ app.post("/v1/admin/seed-mvp", async (c) => {
   if (!bootstrapToken) {
     return c.json({ error: "BOOTSTRAP_NOT_CONFIGURED" }, 500);
   }
+  // Rate limit dicek SEBELUM token dibaca/dibandingkan: IP yang sudah
+  // melewati batas kegagalan tetap ditolak 429 walau tokennya benar.
+  const seedRl = checkSeedRateLimit(ip);
+  if (seedRl.limited) {
+    c.header("Retry-After", String(seedRl.retryAfterSecs));
+    return c.json({ error: "RATE_LIMIT_EXCEEDED" }, 429);
+  }
+
   const auth = c.req.header("authorization");
   const headerToken =
     auth && /^Bearer\s+(.+)$/i.test(auth.trim())
@@ -378,11 +386,6 @@ app.post("/v1/admin/seed-mvp", async (c) => {
       : c.req.header("x-bootstrap-token") ?? "";
 
   if (!headerToken || !constantTimeEqual(headerToken, bootstrapToken)) {
-    const seedRl = checkSeedRateLimit(ip);
-    if (seedRl.limited) {
-      c.header("Retry-After", String(seedRl.retryAfterSecs));
-      return c.json({ error: "RATE_LIMIT_EXCEEDED" }, 429);
-    }
     recordSeedFailure(ip);
     return c.json({ error: "UNAUTHORIZED" }, 401);
   }
