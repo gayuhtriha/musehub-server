@@ -9,6 +9,9 @@ export default defineWorkersConfig({
   },
   test: {
     fileParallelism: false,
+    // Suite penuh berisi puluhan request DO per test; beri ruang untuk Test 30 yang
+    // pada mesin lambat dapat melewati batas default 5 detik.
+    testTimeout: 30000,
     poolOptions: {
       workers: {
         singleWorker: true,

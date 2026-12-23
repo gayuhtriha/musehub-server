@@ -35,6 +35,7 @@ import {
 } from "./dbHelpers.js";
 import { CONTROL_PLANE_SCHEMA_SQL } from "./schema.js";
 import { T02_SCHEMA_SQL } from "./schemaT02.js";
+import { SERVER_VERSION } from "../version.js";
 
 export interface DoHttpResult {
   status: number;
@@ -545,6 +546,42 @@ export class ControlPlaneDO extends DurableObject<Env> {
 
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id, status, created_at DESC);`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_qa_status ON tasks(qa_status, status, updated_at DESC);`);
+
+    const qaReviewCols = this.sql
+      .exec<{ name: string; notnull: number }>(`PRAGMA table_info(task_qa_reviews)`)
+      .toArray();
+    const reviewerNodeIdCol = qaReviewCols.find((c) => c.name === "reviewer_node_id");
+    if (reviewerNodeIdCol && Number(reviewerNodeIdCol.notnull) === 1) {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(`
+          CREATE TABLE task_qa_reviews_new (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            reviewer_node_id TEXT REFERENCES nodes(id),
+            decision TEXT NOT NULL CHECK (decision IN ('APPROVED', 'REJECTED', 'REVISION_REQUESTED')),
+            quality_score REAL NOT NULL CHECK (quality_score >= 0 AND quality_score <= 100),
+            rubric_json TEXT NOT NULL DEFAULT '{}',
+            notes TEXT NOT NULL DEFAULT '',
+            sample_artifact_id TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO task_qa_reviews_new (
+            id, project_id, mission_id, task_id, reviewer_node_id, decision,
+            quality_score, rubric_json, notes, sample_artifact_id, created_at
+          )
+          SELECT
+            id, project_id, mission_id, task_id, reviewer_node_id, decision,
+            quality_score, rubric_json, notes, sample_artifact_id, created_at
+          FROM task_qa_reviews;
+          DROP TABLE task_qa_reviews;
+          ALTER TABLE task_qa_reviews_new RENAME TO task_qa_reviews;
+          CREATE INDEX IF NOT EXISTS idx_qa_reviews_mission ON task_qa_reviews(mission_id, created_at ASC);
+          CREATE INDEX IF NOT EXISTS idx_qa_reviews_task ON task_qa_reviews(task_id, created_at DESC);
+        `);
+      });
+    }
   }
 
   private ensureDefaultWakeEpochsSync(): void {
@@ -3942,7 +3979,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         data[tbl] = this.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM ${tbl}`).toArray();
       }
       return {
-        version: "5.6.0-hardening",
+        version: SERVER_VERSION,
         exported_at: nowIso,
         tables: data,
       };

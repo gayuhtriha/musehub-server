@@ -238,7 +238,7 @@ describe("Sprint 1A Hardening Regression — Dimensi 7 & Observability", () => {
     const verRes = await api("/v1/version", {});
     expect(verRes.status).toBe(200);
     const verBody = await j(verRes);
-    expect(verBody.version).toBe("5.6.0-hardening");
+    expect(verBody.version).toBe("5.8.1");
   });
 });
 

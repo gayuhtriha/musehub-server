@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MuseHub Node Helper (Control Plane v5.8.0 + Global Vector Memory v1.2 + T02 Node Messages & Selective Wake)
+MuseHub Node Helper (Control Plane v5.8.1 + Global Vector Memory v1.2 + T02 Node Messages & Selective Wake)
 Pure Python 3 standard-library client for MuseHub worker nodes.
 
 Features:
@@ -40,7 +40,7 @@ USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
-HELPER_VERSION = "5.8.0"
+HELPER_VERSION = "5.8.1"
 REDACTED = "[REDACTED_IN_CHECKPOINT]"
 CONNECTOR_AUTH_MARKER = "__MUSEHUB_CUSTOM_CONNECTOR__"
 
@@ -1247,7 +1247,7 @@ def _get_header_ci(headers: Any, name: str) -> Optional[str]:
 
 
 def _generate_idempotency_key(node_id: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_.-]+", "-", (node_id or "op")).strip("._-") or "op"
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "-", (node_id or "op")).strip("._-").lower() or "op"
     ms = int(time.time() * 1000)
     rand = secrets.token_hex(4)
     return f"msg-{clean[:20]}-{ms}-{rand}"
