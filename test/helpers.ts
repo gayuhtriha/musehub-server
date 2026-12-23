@@ -49,7 +49,9 @@ export async function api(
   }
   let bodyStr: string | undefined;
   if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
+    if (!headers["Content-Type"] && !headers["content-type"]) {
+      headers["Content-Type"] = "application/json";
+    }
     bodyStr = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
   }
   return SELF.fetch(`https://example.com${path}`, {

@@ -285,17 +285,20 @@ export const MemorySearchFiltersSchema = z.object({
   status: z.string().min(1).max(32).optional(),
   sop_locked: z.boolean().optional(),
   min_quality_score: z.number().min(0).max(100).optional(),
-});
+}).strict();
 
 export const MemorySearchSchema = z.object({
   project_id: z.string().min(1),
   query: z.string().min(1).max(1000),
   workstream: z.string().max(128).optional(),
-  include_shared_skill: z.boolean().optional().default(true),
+  // Tanpa default di schema: server memutuskan fail-closed. Bila filter
+  // workstream/run_id aktif dan field ini absen, shared_skill TIDAK ikut.
+  // Helper v5.7.0 selalu mengirim field ini eksplisit, jadi kompatibel mundur.
+  include_shared_skill: z.boolean().optional(),
   top_k: z.number().int().min(1).max(20).optional().default(5),
   detail_level: z.enum(["compact", "full"]).optional().default("compact"),
   filters: MemorySearchFiltersSchema.optional(),
-});
+}).strict();
 
 export const CreateNodeSchema = z.object({
   node_id: z.string().regex(NODE_ID_REGEX, "node_id must match ^[A-Za-z0-9_-]{2,32}$"),
@@ -339,3 +342,7 @@ export const NodeHeartbeatSchema = z.object({
   helper_version: z.string().min(1).max(64).optional(),
   helper_sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
 }).optional().default({});
+
+export const SeedMvpSchema = z.object({
+  project_token_budget: z.number().int().min(0).max(100_000_000).optional(),
+}).strict();
