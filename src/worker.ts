@@ -48,6 +48,7 @@ import {
 import { ControlPlaneDO } from "./do/ControlPlaneDO.js";
 import { uid } from "./do/dbHelpers.js";
 import { base64ToUint8Array, constantTimeEqual } from "./crypto.js";
+import { SERVER_VERSION } from "./version.js";
 import type { AuthPrincipal, Env } from "./types.js";
 
 const PHASE0_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -357,7 +358,7 @@ function requireAuth(mode: "operator" | "node" | "any") {
 app.get("/v1/health", (c) => {
   return c.json({
     ok: true,
-    version: "5.6.0-hardening",
+    version: SERVER_VERSION,
     capabilities: getCapabilities(c.env),
   });
 });
@@ -365,7 +366,7 @@ app.get("/v1/health", (c) => {
 // Build identity & provenance (public)
 app.get("/v1/version", (c) => {
   return c.json({
-    version: "5.6.0-hardening",
+    version: SERVER_VERSION,
     git_commit: c.env.GIT_COMMIT ?? "local-dev",
     build_id: c.env.BUILD_ID ?? "local-build",
     compatibility_date: c.env.COMPATIBILITY_DATE ?? "2024-11-18",
@@ -511,10 +512,16 @@ app.post("/v1/node-messages", requireAuth("any"), async (c) => {
     );
   }
 
+  const autoIdempotencyKeyPattern = /^msg-[A-Za-z0-9._-]{1,20}-\d{13}-[0-9a-f]{8}$/;
+  const idempotencyKeyForSecretGuard =
+    typeof parsed.data.idempotency_key === "string" &&
+    autoIdempotencyKeyPattern.test(parsed.data.idempotency_key)
+      ? parsed.data.idempotency_key.toLowerCase()
+      : parsed.data.idempotency_key;
   const secretHit = guardSecretFields({
     summary: parsed.data.summary,
     payload: parsed.data.payload,
-    idempotency_key: parsed.data.idempotency_key,
+    idempotency_key: idempotencyKeyForSecretGuard,
     artifact_refs: parsed.data.artifact_refs,
     workstream_id: parsed.data.workstream_id,
   });

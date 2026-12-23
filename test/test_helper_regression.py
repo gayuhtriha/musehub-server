@@ -266,12 +266,17 @@ class HelperRegressionTest(unittest.TestCase):
             ):
                 rc = musehub_helper.cmd_node_heartbeat(argparse.Namespace(quota_state=None))
             self.assertEqual(rc, 0)
-            self.assertEqual(captured["body"]["helper_version"], "5.8.0")
+            self.assertEqual(captured["body"]["helper_version"], "5.8.1")
             expected_sha = hashlib.sha256((HELPER_DIR / "musehub_helper.py").read_bytes()).hexdigest()
             self.assertEqual(captured["body"]["helper_sha256"], expected_sha)
 
         cron_script = (REPO_ROOT / "scripts" / "bootstrap-worker-vm.sh").read_text(encoding="utf-8")
         self.assertIn("flock -n /var/lock/musehub-claim.lock", cron_script)
+
+    def test_v581_generate_idempotency_key_is_lowercase(self) -> None:
+        key = musehub_helper._generate_idempotency_key("CTR-02")
+        self.assertEqual(key, key.lower())
+        self.assertRegex(key, r"^msg-ctr-02-\d{13}-[0-9a-f]{8}$")
 
 
     def test_sprint1b_isolated_task_workdir_and_cleanup(self) -> None:
