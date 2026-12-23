@@ -30,6 +30,7 @@ import {
   ftsEscapeQuery,
   insertTaskEventSync,
   minIso,
+  sha256HexSync,
   uid,
 } from "./dbHelpers.js";
 import { CONTROL_PLANE_SCHEMA_SQL } from "./schema.js";
@@ -805,6 +806,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
         processed++;
         this.sql.exec(
           `UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'`,
+          nowIso,
+          app.id
+        );
+        this.sql.exec(
+          `UPDATE node_messages
+           SET state = 'revoked', revoked_at = ?, revoked_by = 'system', revoke_reason = 'approval_expired'
+           WHERE approval_id = ? AND kind = 'APPROVAL_REQ' AND state = 'pending'`,
           nowIso,
           app.id
         );
@@ -1743,6 +1751,17 @@ export class ControlPlaneDO extends DurableObject<Env> {
           expAt,
           nowIso
         );
+        this.insertApprovalReqMirrorSync({
+          projectId: input.project_id,
+          taskId,
+          approvalId,
+          missionId: input.mission_id ?? null,
+          summary: input.objective,
+          expiresAt: expAt,
+          nodeId: principal.kind === "node" ? principal.nodeId : null,
+          nodeRole: principal.kind === "node" ? principal.role : null,
+          nowIso,
+        });
         insertTaskEventSync(this.sql, {
           taskId,
           nodeId: principal.kind === "node" ? principal.nodeId : null,
@@ -1779,7 +1798,11 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
-  async claimTask(nodeId: string, authRole: NodeRole): Promise<DoHttpResult> {
+  async claimTask(
+    nodeId: string,
+    authRole: NodeRole,
+    strict?: { task_id: string; expected_context_hash: string }
+  ): Promise<DoHttpResult> {
     const lease = await generateOpaqueToken("lease");
     return this.ctx.storage.transactionSync(() => {
       const hasMore = this.reconcileOverdueItemsSync();
@@ -1832,6 +1855,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
       const nodeSkills = new Set(safeJsonParse<string[]>(node.skills_json, []));
       type ClaimCandidate = {
         id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: NodeRole; objective: string;
+        context_hash: string;
         context_json: string; acceptance_json: string; constraints_json: string; required_skills_json: string;
         execution_method: string; fallback_method: string | null; fallback_config_json: string;
         output_limit_words: number; token_budget: number; max_token_budget: number; is_pilot: number;
@@ -1841,9 +1865,13 @@ export class ControlPlaneDO extends DurableObject<Env> {
       let offset = 0;
       const pageSize = 50;
       while (true) {
+        const strictFilter = strict ? " AND t.id = ?" : "";
+        const queryArgs: unknown[] = [nodeId, nowIso, authRole, authRole];
+        if (strict) queryArgs.push(strict.task_id);
+        queryArgs.push(pageSize, offset);
         const batch = this.sql
           .exec<ClaimCandidate>(
-            `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_json,
+            `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_hash, t.context_json,
                     t.acceptance_json, t.constraints_json, t.required_skills_json,
                     t.execution_method, t.fallback_method, t.fallback_config_json,
                     t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
@@ -1856,10 +1884,10 @@ export class ControlPlaneDO extends DurableObject<Env> {
                AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1 AND t.target_role NOT IN ('qa', 'planner')))
                AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
                AND NOT EXISTS (SELECT 1 FROM task_dependencies td WHERE td.task_id = t.id AND td.satisfied = 0)
-               AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))
+               AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))${strictFilter}
              ORDER BY t.priority DESC, t.created_at ASC, t.id ASC
              LIMIT ? OFFSET ?`,
-            nodeId, nowIso, authRole, authRole, pageSize, offset
+            ...queryArgs
           )
           .toArray();
         candidate = batch.find((row) => {
@@ -1871,9 +1899,19 @@ export class ControlPlaneDO extends DurableObject<Env> {
       }
 
       if (!candidate) {
+        if (strict) {
+          return { status: 409, body: { error: "TASK_NOT_CLAIMABLE" } };
+        }
         this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
         this.recomputeNextAlarmSync(hasMore);
         return { status: 204, body: null };
+      }
+
+      if (
+        strict &&
+        candidate.context_hash.toLowerCase() !== strict.expected_context_hash.toLowerCase()
+      ) {
+        return { status: 409, body: { error: "CONTEXT_HASH_MISMATCH" } };
       }
 
       const startedAt = candidate.started_at ?? nowIso;
@@ -1925,6 +1963,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           mission_id: candidate.mission_id,
           run_id: candidate.run_id,
           role: candidate.target_role,
+          context_hash: candidate.context_hash,
           fencing_token: nextFencing,
           lease_token: lease.token,
           lease_expires_at: leaseExp,
@@ -2151,6 +2190,23 @@ export class ControlPlaneDO extends DurableObject<Env> {
               `INSERT INTO approvals (id, project_id, task_id, action, scope, status, requested_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
               approvalId, child.project_id, child.id, child.side_effect_risk, child.objective.slice(0, 120), actor.nodeId ?? actor.operatorId ?? "system", expAt, nowIso
             );
+            let actorRole: string | null = null;
+            if (actor.nodeId) {
+              actorRole =
+                this.sql
+                  .exec<{ role: string }>(`SELECT role FROM nodes WHERE id = ? LIMIT 1`, actor.nodeId)
+                  .toArray()[0]?.role ?? null;
+            }
+            this.insertApprovalReqMirrorSync({
+              projectId: child.project_id,
+              taskId: child.id,
+              approvalId,
+              summary: child.objective,
+              expiresAt: expAt,
+              nodeId: actor.nodeId ?? null,
+              nodeRole: actorRole,
+              nowIso,
+            });
             insertTaskEventSync(this.sql, {
               taskId: child.id, nodeId: actor.nodeId ?? null, operatorId: actor.operatorId ?? null,
               eventType: "waiting_approval", detail: { approval_id: approvalId, expires_at: expAt }, nowIso,
@@ -2787,6 +2843,163 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
+  private decideApprovalSync(
+    approvalId: string,
+    operatorId: string,
+    decision: "approve" | "reject",
+    note: string | undefined,
+    nowIso: string,
+    opts?: { idempotencyKey?: string; sha256?: string; summary?: string }
+  ): DoHttpResult & {
+    decisionMessage?: Record<string, unknown> | null;
+    decisionToNode?: string;
+    decisionBumped?: boolean;
+  } {
+    const app = this.sql
+      .exec<{ id: string; task_id: string; status: string; expires_at: string }>(
+        `SELECT id, task_id, status, expires_at FROM approvals WHERE id = ? LIMIT 1`,
+        approvalId
+      )
+      .toArray()[0];
+
+    if (!app) return { status: 404, body: { error: "APPROVAL_NOT_FOUND" } };
+    if (app.status !== "pending") {
+      return { status: 409, body: { error: "APPROVAL_ALREADY_DECIDED", status: app.status } };
+    }
+
+    if (parseRfc3339Ms(app.expires_at) <= parseRfc3339Ms(nowIso)) {
+      this.sql.exec(
+        `UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'`,
+        nowIso,
+        approvalId
+      );
+      this.sql.exec(
+        `UPDATE node_messages
+         SET state = 'revoked', revoked_at = ?, revoked_by = 'system', revoke_reason = 'approval_expired'
+         WHERE approval_id = ? AND kind = 'APPROVAL_REQ' AND state = 'pending'`,
+        nowIso,
+        approvalId
+      );
+      this.sql.exec(
+        `UPDATE tasks SET status = 'dead_letter', updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+        nowIso,
+        app.task_id
+      );
+      insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "approval_expired", detail: { approval_id: approvalId }, nowIso });
+      insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "dead_letter", detail: { reason: "approval_expired" }, nowIso });
+      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+      this.recomputeNextAlarmSync();
+      return { status: 409, body: { error: "APPROVAL_EXPIRED" } };
+    }
+
+    const nextAppStatus = decision === "approve" ? "used" : "rejected";
+    const upd = this.sql.exec(
+      `UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?
+       WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+      nextAppStatus,
+      operatorId,
+      nowIso,
+      approvalId,
+      nowIso
+    );
+    if (upd.rowsWritten === 0) {
+      return { status: 409, body: { error: "APPROVAL_CONFLICT" } };
+    }
+
+    const nextTaskStatus = decision === "approve" ? "queued" : "cancelled";
+    const taskRow = this.sql
+      .exec<{ target_role: string }>(`SELECT target_role FROM tasks WHERE id = ? LIMIT 1`, app.task_id)
+      .toArray()[0];
+
+    this.sql.exec(
+      `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+      nextTaskStatus,
+      nowIso,
+      app.task_id
+    );
+    insertTaskEventSync(this.sql, {
+      taskId: app.task_id,
+      operatorId,
+      eventType: "approval_decided",
+      detail: { decision, note: note ?? "" },
+      nowIso,
+    });
+
+    let decisionMessage: Record<string, unknown> | null = null;
+    let decisionToNode: string | undefined;
+    let decisionBumped = false;
+    const req = this.sql
+      .exec<NodeMessageRow>(
+        `SELECT * FROM node_messages
+         WHERE approval_id = ? AND kind = 'APPROVAL_REQ' AND state = 'pending'
+         LIMIT 1`,
+        approvalId
+      )
+      .toArray()[0];
+    if (req) {
+      decisionToNode = req.from_node === "system" ? "system" : req.from_node;
+      const nextSeq =
+        this.sql
+          .exec<{ next_seq: number }>(
+            `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM node_messages WHERE thread_id = ?`,
+            req.thread_id
+          )
+          .toArray()[0]?.next_seq ?? 1;
+      const decisionId = uid("nmsg");
+      const decisionSummary = (opts?.summary?.trim() || note?.trim() || decision).slice(0, 500);
+      const decisionPayload: Record<string, unknown> = {
+        decision,
+        approval_id: approvalId,
+        ...(note ? { note } : {}),
+      };
+      decisionBumped = this.insertNodeMessageSync({
+        id: decisionId,
+        threadId: req.thread_id,
+        seq: nextSeq,
+        projectId: req.project_id,
+        workstreamId: req.workstream_id,
+        missionId: req.mission_id ?? null,
+        taskId: req.task_id ?? app.task_id,
+        approvalId,
+        replyToId: req.id,
+        fromNode: OPERATOR_MAILBOX,
+        fromRole: "operator",
+        toNode: decisionToNode,
+        kind: "DECISION",
+        idempotencyKey: opts?.idempotencyKey ?? ("dec:" + approvalId),
+        summary: decisionSummary,
+        payload: decisionPayload,
+        artifactRefs: [],
+        sha256: opts?.sha256 ?? sha256HexSync(JSON.stringify(decisionPayload)),
+        createdAt: nowIso,
+      });
+      this.sql.exec(
+        `UPDATE node_messages SET state = 'acked', acked_at = ?, acked_by = ? WHERE id = ? AND state = 'pending'`,
+        nowIso,
+        operatorId,
+        req.id
+      );
+      const inserted = this.sql
+        .exec<NodeMessageRow>(`SELECT * FROM node_messages WHERE id = ? LIMIT 1`, decisionId)
+        .toArray()[0];
+      decisionMessage = inserted ? this.projectNodeMessage(inserted) : null;
+    }
+
+    if (decision === "approve" && taskRow) {
+      bumpWakeEpochSync(this.sql, taskRow.target_role, nowIso);
+    }
+    bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
+    this.recomputeNextAlarmSync();
+
+    return {
+      status: 200,
+      body: { approval_id: approvalId, status: nextAppStatus, task_id: app.task_id, task_status: nextTaskStatus },
+      decisionMessage,
+      decisionToNode,
+      decisionBumped,
+    };
+  }
+
   async decideApproval(
     approvalId: string,
     operatorId: string,
@@ -2794,79 +3007,14 @@ export class ControlPlaneDO extends DurableObject<Env> {
     note?: string
   ): Promise<DoHttpResult> {
     return this.ctx.storage.transactionSync(() => {
-      const nowIso = nowRfc3339();
-      const app = this.sql
-        .exec<{ id: string; task_id: string; status: string; expires_at: string }>(
-          `SELECT id, task_id, status, expires_at FROM approvals WHERE id = ? LIMIT 1`,
-          approvalId
-        )
-        .toArray()[0];
-
-      if (!app) return { status: 404, body: { error: "APPROVAL_NOT_FOUND" } };
-      if (app.status !== "pending") {
-        return { status: 409, body: { error: "APPROVAL_ALREADY_DECIDED", status: app.status } };
-      }
-
-      if (parseRfc3339Ms(app.expires_at) <= parseRfc3339Ms(nowIso)) {
-        this.sql.exec(
-          `UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'`,
-          nowIso,
-          approvalId
-        );
-        this.sql.exec(
-          `UPDATE tasks SET status = 'dead_letter', updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
-          nowIso,
-          app.task_id
-        );
-        insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "approval_expired", detail: { approval_id: approvalId }, nowIso });
-        insertTaskEventSync(this.sql, { taskId: app.task_id, operatorId, eventType: "dead_letter", detail: { reason: "approval_expired" }, nowIso });
-        bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
-        this.recomputeNextAlarmSync();
-        return { status: 409, body: { error: "APPROVAL_EXPIRED" } };
-      }
-
-      const nextAppStatus = decision === "approve" ? "used" : "rejected";
-      const upd = this.sql.exec(
-        `UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?
-         WHERE id = ? AND status = 'pending' AND expires_at > ?`,
-        nextAppStatus,
-        operatorId,
-        nowIso,
+      const result = this.decideApprovalSync(
         approvalId,
-        nowIso
-      );
-      if (upd.rowsWritten === 0) {
-        return { status: 409, body: { error: "APPROVAL_CONFLICT" } };
-      }
-
-      const nextTaskStatus = decision === "approve" ? "queued" : "cancelled";
-      const taskRow = this.sql
-        .exec<{ target_role: string }>(`SELECT target_role FROM tasks WHERE id = ? LIMIT 1`, app.task_id)
-        .toArray()[0];
-
-      this.sql.exec(
-        `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'`,
-        nextTaskStatus,
-        nowIso,
-        app.task_id
-      );
-      insertTaskEventSync(this.sql, {
-        taskId: app.task_id,
         operatorId,
-        eventType: "approval_decided",
-        detail: { decision, note: note ?? "" },
-        nowIso,
-      });
-      if (decision === "approve" && taskRow) {
-        bumpWakeEpochSync(this.sql, taskRow.target_role, nowIso);
-      }
-      bumpWakeEpochSync(this.sql, "__dashboard__", nowIso);
-      this.recomputeNextAlarmSync();
-
-      return {
-        status: 200,
-        body: { approval_id: approvalId, status: nextAppStatus, task_id: app.task_id, task_status: nextTaskStatus },
-      };
+        decision,
+        note,
+        nowRfc3339()
+      );
+      return { status: result.status, body: result.body };
     });
   }
 
@@ -4387,6 +4535,45 @@ export class ControlPlaneDO extends DurableObject<Env> {
     return false;
   }
 
+  private insertApprovalReqMirrorSync(params: {
+    projectId: string;
+    taskId: string;
+    approvalId: string;
+    missionId?: string | null;
+    summary: string;
+    expiresAt: string;
+    nodeId?: string | null;
+    nodeRole?: string | null;
+    nowIso: string;
+  }): void {
+    const payload = {
+      approval_id: params.approvalId,
+      task_id: params.taskId,
+      expires_at: params.expiresAt,
+    };
+    this.insertNodeMessageSync({
+      id: uid("nmsg"),
+      threadId: uid("thr"),
+      seq: 1,
+      projectId: params.projectId,
+      workstreamId: params.projectId,
+      missionId: params.missionId ?? null,
+      taskId: params.taskId,
+      approvalId: params.approvalId,
+      replyToId: null,
+      fromNode: params.nodeId ?? "system",
+      fromRole: params.nodeRole ?? "system",
+      toNode: OPERATOR_MAILBOX,
+      kind: "APPROVAL_REQ",
+      idempotencyKey: "apr:" + params.approvalId,
+      summary: params.summary.slice(0, 500),
+      payload,
+      artifactRefs: [],
+      sha256: sha256HexSync(JSON.stringify(payload)),
+      createdAt: params.nowIso,
+    });
+  }
+
   async sendNodeMessage(principal: AuthPrincipal, input: SendNodeMessageInput): Promise<DoHttpResult> {
     const fromNode = principal.kind === "operator" ? OPERATOR_MAILBOX : principal.nodeId;
     const fromRole = principal.kind === "operator" ? "operator" : principal.role;
@@ -4492,7 +4679,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
           if (principal.kind !== "operator") {
             return { status: 403, body: { error: "OPERATOR_AUTH_REQUIRED" } };
           }
-          if (decisionValue === "answer" || !decisionValue) {
+          if (decisionValue !== "approve" && decisionValue !== "reject") {
             return { status: 422, body: { error: "DECISION_INVALID_FOR_TARGET" } };
           }
         } else {
@@ -4513,8 +4700,43 @@ export class ControlPlaneDO extends DurableObject<Env> {
         threadId = target.thread_id;
         replyTarget = target;
         if (target.kind === "APPROVAL_REQ" && target.approval_id !== null) {
-          // T02-PHASE3-HOOK: wire decideApprovalSync here
-          return { status: 501, body: { error: "APPROVAL_GATE_HOOK_PENDING" } };
+          const decision = decisionValue as "approve" | "reject";
+          const payloadObj = input.payload as Record<string, unknown>;
+          const note = typeof payloadObj.note === "string" ? payloadObj.note : undefined;
+          const result = this.decideApprovalSync(
+            target.approval_id,
+            principal.kind === "operator" ? principal.operatorId : "",
+            decision,
+            note,
+            nowIso,
+            { idempotencyKey: input.idempotency_key, sha256: contentSha, summary: input.summary }
+          );
+          if (result.status !== 200) {
+            return { status: result.status, body: result.body };
+          }
+          const appBody = result.body as {
+            approval_id: string;
+            status: string;
+            task_id: string;
+            task_status: string;
+          };
+          return {
+            status: 201,
+            body: {
+              message: result.decisionMessage ?? null,
+              thread_id: target.thread_id,
+              wake: {
+                to_node: result.decisionToNode ?? target.from_node,
+                bumped: Boolean(result.decisionBumped),
+              },
+              approval: {
+                approval_id: appBody.approval_id,
+                status: appBody.status,
+                task_id: appBody.task_id,
+                task_status: appBody.task_status,
+              },
+            },
+          };
         }
         autoAckTarget = true;
       } else if (input.reply_to_id) {

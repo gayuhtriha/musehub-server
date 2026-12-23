@@ -35,6 +35,7 @@ import {
   RevokeNodeMessageSchema,
   SendNodeMessageSchema,
   WakeProbeQuerySchema,
+  ClaimTaskSchema,
   NODE_MESSAGE_MAX_PAYLOAD_BYTES,
   canonicalContextHash,
   canonicalResultHash,
@@ -630,7 +631,15 @@ app.post("/v1/nodes/:nodeId/claim", requireAuth("node"), async (c) => {
     return c.json({ error: "NODE_ID_MISMATCH" }, 403);
   }
 
-  const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role);
+  const raw = (c.get("rawBody") ?? "").trim();
+  let strict: { task_id: string; expected_context_hash: string } | undefined;
+  if (raw !== "" && raw !== "null" && raw !== "{}") {
+    const parsed = parseJsonBody(c, ClaimTaskSchema, false);
+    if (!parsed.ok) return parsed.response;
+    strict = parsed.data;
+  }
+
+  const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role, strict);
   if (res.status === 204) {
     return new Response(null, { status: 204, headers: res.headers });
   }
@@ -743,6 +752,11 @@ app.post("/v1/approvals/:approvalId/decide", requireAuth("operator"), async (c) 
 
   const parsed = parseJsonBody(c, DecideApprovalSchema);
   if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({ note: parsed.data.note });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
 
   const approvalId = (c.req.param("approvalId") ?? "");
   const res = await getControlPlaneStub(c.env).decideApproval(
@@ -1052,6 +1066,16 @@ app.post("/v1/memory/propose", requireAuth("any"), async (c) => {
     );
   }
 
+  const strictSecretHit = guardSecretFields({
+    title: parsed.data.title,
+    summary_compact: parsed.data.summary_compact,
+    content: parsed.data.content,
+    workstream: parsed.data.workstream,
+  });
+  if (!strictSecretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: strictSecretHit.field }, 422);
+  }
+
   const contentHash = await sha256Hex(parsed.data.content.trim());
   const res = await getControlPlaneStub(c.env).proposeMemory(
     principal,
@@ -1080,6 +1104,11 @@ app.post("/v1/memory/:memoryId/supersede", requireAuth("any"), async (c) => {
   const parsed = parseJsonBody(c, MemorySupersedeSchema);
   if (!parsed.ok) return parsed.response;
 
+  const secretHit = guardSecretFields({ reason: parsed.data.reason });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
+
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).supersedeMemory(
     memoryId,
@@ -1106,6 +1135,11 @@ app.post("/v1/memory/:memoryId/feedback", requireAuth("any"), async (c) => {
   const principal = c.get("principal");
   const parsed = parseJsonBody(c, MemoryFeedbackSchema);
   if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({ note: parsed.data.note });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
 
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).feedbackMemory(
