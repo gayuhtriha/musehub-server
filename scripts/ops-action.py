@@ -422,9 +422,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _reject_credential_args(argv: List[str]) -> bool:
+    forbidden = {
+        "--api-key",
+        "--apikey",
+        "--api_key",
+        "--operator-key",
+        "--operator_key",
+        "--token",
+    }
+    for arg in argv:
+        name = arg.split("=", 1)[0].strip().lower()
+        if name in forbidden:
+            sys.stderr.write(
+                "API key tidak boleh diberikan lewat argumen CLI; "
+                "gunakan env MUSEHUB_OPERATOR_KEY atau prompt getpass.\n"
+            )
+            return True
+    return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if _reject_credential_args(raw_argv):
+        return 2
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     raw_base = getattr(args, "base_url", None) or os.environ.get("MUSEHUB_URL") or DEFAULT_BASE_URL
     try:
