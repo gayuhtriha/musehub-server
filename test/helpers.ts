@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 
 export interface SeededEnv {
   operatorKey: string;
@@ -58,5 +58,15 @@ export async function api(
     method: options.method ?? "GET",
     headers,
     body: bodyStr,
+  });
+}
+
+// Bersihkan alarm DO yang masih terjadwal sebelum isolated storage stack frame
+// di-pop oleh vitest-pool-workers. Tanpa ini, alarm yang tertinggal dapat
+// terpicu saat teardown/file SQLite sudah ditutup.
+export async function clearControlPlaneAlarms(): Promise<void> {
+  const stub = env.CONTROL_PLANE.get(env.CONTROL_PLANE.idFromName("global-control-plane-v1"));
+  await (runInDurableObject as any)(stub, async (_instance: any, state: any) => {
+    await state.storage.deleteAlarm();
   });
 }

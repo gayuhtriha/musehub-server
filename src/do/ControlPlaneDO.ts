@@ -5909,6 +5909,12 @@ export class ControlPlaneDO extends DurableObject<Env> {
         });
       }
     }
+    // Outbox bisa saja sudah dikuras (pending -> completed/failed). Hitung ulang
+    // alarm agar alarm sisa antrean yang sudah kosong tidak tertinggal dan
+    // terpicu setelah tidak ada pekerjaan nyata.
+    this.ctx.storage.transactionSync(() => {
+      this.recomputeNextAlarmSync();
+    });
     return { processed: dueRows.length };
   }
 
