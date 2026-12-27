@@ -199,7 +199,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
     const prom = await api(`/v1/memory/${m1.id}/promote`, {
       method: "POST",
       key: plannerKey,
-      body: {},
+      body: { approval_note: "ACC GAYUH WA test" },
     });
     expect(prom.status).toBe(200);
     expect(((await prom.json()) as any).status).toBe("active");
@@ -239,7 +239,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
       },
     });
     const m2 = (await p2.json()) as any; m2.id = m2.memory_id;
-    await api(`/v1/memory/${m2.id}/promote`, { method: "POST", key: plannerKey, body: {} });
+    await api(`/v1/memory/${m2.id}/promote`, { method: "POST", key: plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
 
     const rel = await api("/v1/memory/relations", {
       method: "POST",
@@ -251,7 +251,7 @@ describe("03 - Artifacts (Phase 0 BLOB + HMAC) & Global Vector Memory v1.2", () 
     const sup = await api(`/v1/memory/${m1.id}/supersede`, {
       method: "POST",
       key: plannerKey,
-      body: { new_memory_id: m2.id, reason: "Replaced by v2" },
+      body: { approval_note: "ACC GAYUH WA test", new_memory_id: m2.id, reason: "Replaced by v2" },
     });
     expect(sup.status).toBe(200);
 

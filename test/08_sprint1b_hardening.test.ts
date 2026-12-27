@@ -79,7 +79,7 @@ describe("Sprint 1B Hardening — Vectorize Isolation, R2 Integrity/Fence & Exec
     });
     expect(mARes.status).toBe(201);
     const mA = await j(mARes);
-    const mAProm = await api(`/v1/memory/${mA.memory_id}/promote`, { method: "POST", key: plannerKey, body: {} });
+    const mAProm = await api(`/v1/memory/${mA.memory_id}/promote`, { method: "POST", key: plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
     expect(mAProm.status).toBe(200);
 
     const mBRes = await api("/v1/memory/propose", {

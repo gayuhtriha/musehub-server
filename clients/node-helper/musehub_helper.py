@@ -1052,12 +1052,13 @@ def cmd_download_artifact(args: argparse.Namespace) -> int:
 def cmd_memory_search(args: argparse.Namespace) -> int:
     api_url, _, node_key, _ = get_config()
     body: Dict[str, Any] = {
-        "project_id": args.project_id,
         "query": args.query,
         "include_shared_skill": not args.no_shared_skill,
         "top_k": args.top_k,
         "detail_level": args.detail_level,
     }
+    if args.project_id:
+        body["project_id"] = args.project_id
     if args.workstream:
         body["workstream"] = args.workstream
     status, resp = http_json(
@@ -1078,16 +1079,24 @@ def cmd_memory_propose(args: argparse.Namespace) -> int:
         else args.content
     )
     body: Dict[str, Any] = {
-        "project_id": None if args.scope == "shared_skill" else args.project_id,
         "workstream": args.workstream,
         "scope": args.scope,
         "memory_type": args.memory_type,
         "title": args.title,
         "summary_compact": args.summary,
         "content": content,
-        "source_task_id": args.source_task_id,
         "confidence": args.confidence,
     }
+    if args.scope == "shared_skill":
+        body["project_id"] = None
+    elif args.project_id:
+        body["project_id"] = args.project_id
+    if args.source_task_id:
+        body["source_task_id"] = args.source_task_id
+    if args.valid_until:
+        body["valid_until"] = args.valid_until
+    if args.sop_locked:
+        body["sop_locked"] = True
     status, resp = http_json(
         "POST",
         f"{api_url}/v1/memory/propose",
@@ -1095,8 +1104,103 @@ def cmd_memory_propose(args: argparse.Namespace) -> int:
         body=body,
         retry_on_timeout=False,
     )
-    if status != 201:
+    if status not in (200, 201):
         sys.stderr.write(json.dumps({"error": "memory_propose_failed", "status": status, "detail": resp}) + "\n")
+        return 1
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0
+
+
+def cmd_memory_list(args: argparse.Namespace) -> int:
+    from urllib.parse import urlencode
+
+    api_url, _, node_key, _ = get_config()
+    params: Dict[str, Any] = {"status": args.status, "limit": args.limit}
+    if args.scope:
+        params["scope"] = args.scope
+    if args.workstream:
+        params["workstream"] = args.workstream
+    if args.project_id:
+        params["project_id"] = args.project_id
+    if args.exclude_expired:
+        params["include_expired"] = "false"
+    qs = urlencode(params)
+    status, resp = http_json("GET", f"{api_url}/v1/memory?{qs}", node_key=node_key)
+    if status != 200:
+        sys.stderr.write(json.dumps({"error": "memory_list_failed", "status": status, "detail": resp}) + "\n")
+        return 1
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0
+
+
+def cmd_memory_promote(args: argparse.Namespace) -> int:
+    from urllib.parse import quote
+
+    api_url, _, node_key, _ = get_config()
+    body: Dict[str, Any] = {"approval_note": args.approval_note}
+    if args.scope:
+        body["scope"] = args.scope
+    if args.valid_until:
+        body["valid_until"] = args.valid_until
+    if args.sop_locked is not None:
+        body["sop_locked"] = args.sop_locked
+    mid = quote(args.memory_id, safe="")
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/memory/{mid}/promote",
+        node_key=node_key,
+        body=body,
+        retry_on_timeout=False,
+    )
+    if status != 200:
+        sys.stderr.write(json.dumps({"error": "memory_promote_failed", "status": status, "detail": resp}) + "\n")
+        return 1
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0
+
+
+def cmd_memory_supersede(args: argparse.Namespace) -> int:
+    from urllib.parse import quote
+
+    api_url, _, node_key, _ = get_config()
+    body: Dict[str, Any] = {
+        "new_memory_id": args.new_memory_id,
+        "approval_note": args.approval_note,
+    }
+    if args.reason:
+        body["reason"] = args.reason
+    old_id = quote(args.old_memory_id, safe="")
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/memory/{old_id}/supersede",
+        node_key=node_key,
+        body=body,
+        retry_on_timeout=False,
+    )
+    if status != 200:
+        sys.stderr.write(json.dumps({"error": "memory_supersede_failed", "status": status, "detail": resp}) + "\n")
+        return 1
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0
+
+
+def cmd_memory_revoke(args: argparse.Namespace) -> int:
+    from urllib.parse import quote
+
+    api_url, _, node_key, _ = get_config()
+    body: Dict[str, Any] = {"approval_note": args.approval_note}
+    if args.reason:
+        body["reason"] = args.reason
+    mid = quote(args.memory_id, safe="")
+    status, resp = http_json(
+        "POST",
+        f"{api_url}/v1/memory/{mid}/revoke",
+        node_key=node_key,
+        body=body,
+        retry_on_timeout=False,
+    )
+    if status != 200:
+        sys.stderr.write(json.dumps({"error": "memory_revoke_failed", "status": status, "detail": resp}) + "\n")
         return 1
     print(json.dumps(resp, ensure_ascii=False))
     return 0
@@ -1761,7 +1865,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     ms = sub.add_parser("memory-search", help="Search Global Vector Memory")
-    ms.add_argument("--project-id", required=True)
+    ms.add_argument("--project-id", default=None)
     ms.add_argument("--query", required=True)
     ms.add_argument("--workstream", default=None)
     ms.add_argument("--top-k", type=int, default=5)
@@ -1778,8 +1882,37 @@ def build_parser() -> argparse.ArgumentParser:
     cg = mp.add_mutually_exclusive_group(required=True)
     cg.add_argument("--content")
     cg.add_argument("--content-file")
-    mp.add_argument("--source-task-id", required=True)
+    mp.add_argument("--source-task-id", default=None)
+    mp.add_argument("--valid-until", default=None)
+    mp.add_argument("--sop-locked", action="store_true")
     mp.add_argument("--confidence", type=float, default=0.8)
+
+    ml = sub.add_parser("memory-list", help="List memories by status/scope/workstream")
+    ml.add_argument("--status", choices=["candidate", "active", "superseded", "expired", "revoked", "all"], default="active")
+    ml.add_argument("--scope", choices=["project", "shared_skill"], default=None)
+    ml.add_argument("--workstream", default=None)
+    ml.add_argument("--project-id", default=None)
+    ml.add_argument("--limit", type=int, default=50)
+    ml.add_argument("--exclude-expired", action="store_true")
+
+    mpr = sub.add_parser("memory-promote", help="Promote candidate memory (planner/operator, requires WA approval note)")
+    mpr.add_argument("--memory-id", required=True)
+    mpr.add_argument("--approval-note", required=True)
+    mpr.add_argument("--scope", choices=["project", "shared_skill"], default=None)
+    mpr.add_argument("--valid-until", default=None)
+    mpr.add_argument("--sop-locked", dest="sop_locked", action="store_true", default=None)
+    mpr.add_argument("--no-sop-locked", dest="sop_locked", action="store_false")
+
+    msup = sub.add_parser("memory-supersede", help="Supersede active memory with a newer entry (planner/operator)")
+    msup.add_argument("--old-memory-id", required=True)
+    msup.add_argument("--new-memory-id", required=True)
+    msup.add_argument("--approval-note", required=True)
+    msup.add_argument("--reason", default=None)
+
+    mrev = sub.add_parser("memory-revoke", help="Revoke memory entry (planner/operator)")
+    mrev.add_argument("--memory-id", required=True)
+    mrev.add_argument("--approval-note", required=True)
+    mrev.add_argument("--reason", default=None)
 
     api = sub.add_parser("api", help="Call a MuseHub API path with node authentication")
     api.add_argument("method", choices=["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -1815,6 +1948,10 @@ def main() -> int:
         "download-artifact": cmd_download_artifact,
         "memory-search": cmd_memory_search,
         "memory-propose": cmd_memory_propose,
+        "memory-list": cmd_memory_list,
+        "memory-promote": cmd_memory_promote,
+        "memory-supersede": cmd_memory_supersede,
+        "memory-revoke": cmd_memory_revoke,
         "api": cmd_api,
         "batch-status": cmd_batch_status,
         "validate-caption": cmd_validate_caption,

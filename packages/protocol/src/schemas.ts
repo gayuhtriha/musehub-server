@@ -263,10 +263,17 @@ export const MemoryPromoteSchema = z.object({
   revalidate_at: z.string().nullable().optional(),
   sop_locked: z.boolean().optional(),
   quality_score: z.number().min(0).max(100).optional(),
+  approval_note: z.string().min(1).max(500).optional(),
 });
 
 export const MemorySupersedeSchema = z.object({
   new_memory_id: z.string().min(1),
+  reason: z.string().max(500).optional(),
+  approval_note: z.string().min(1).max(500).optional(),
+});
+
+export const MemoryRevokeSchema = z.object({
+  approval_note: z.string().min(1).max(500).optional(),
   reason: z.string().max(500).optional(),
 });
 
@@ -292,7 +299,7 @@ export const MemorySearchFiltersSchema = z.object({
 }).strict();
 
 export const MemorySearchSchema = z.object({
-  project_id: z.string().min(1),
+  project_id: z.string().min(1).optional(),
   query: z.string().min(1).max(1000),
   workstream: z.string().max(128).optional(),
   // Tanpa default di schema: server memutuskan fail-closed. Bila filter

@@ -201,13 +201,13 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
     const mB = await j(await propose(e.researchBKey, {
       project_id: PROJECT_B, workstream: "ws_beta", source_task_id: e.taskB, title: "Memory B", content: "Content B governance",
     }));
-    expect((await api(`/v1/memory/${mA.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} })).status).toBe(200);
+    expect((await api(`/v1/memory/${mA.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } })).status).toBe(200);
 
     // Planner project A tidak boleh promote candidate project B.
-    expect((await api(`/v1/memory/${mB.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} })).status).toBe(403);
+    expect((await api(`/v1/memory/${mB.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } })).status).toBe(403);
     // Supersede lintas project ditolak.
     expect([403, 422]).toContain((await api(`/v1/memory/${mA.memory_id}/supersede`, {
-      method: "POST", key: e.plannerKey, body: { new_memory_id: mB.memory_id },
+      method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test", new_memory_id: mB.memory_id },
     })).status);
     // Feedback lintas project ditolak.
     expect([403, 404, 422]).toContain((await api(`/v1/memory/${mB.memory_id}/feedback`, {
@@ -281,7 +281,7 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
       project_id: e.projectId, source_task_id: e.taskA, title: "Alpha scoped rule",
       content: "Scoped alpha content zeta", workstream: "ws_alpha",
     }));
-    await api(`/v1/memory/${mProj.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} });
+    await api(`/v1/memory/${mProj.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
 
     const mShared = await j(await propose(e.researchKey, {
       project_id: null, scope: "shared_skill", source_task_id: e.taskA, title: "Generic zeta skill",
@@ -342,7 +342,7 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
       project_id: e.projectId, source_task_id: e.taskA, title: "Coverage 100% rule",
       content: "Percent literal content", workstream: "ws_alpha",
     }));
-    await api(`/v1/memory/${mPct.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} });
+    await api(`/v1/memory/${mPct.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
     const pctSearch = await j(await api("/v1/memory/search", {
       method: "POST", key: e.researchKey,
       body: { project_id: e.projectId, query: "%", include_shared_skill: false },
@@ -355,7 +355,7 @@ describe("Tiket #1 Paket Keamanan & Isolasi Scope", () => {
     const mem = await j(await propose(e.researchKey, {
       project_id: e.projectId, source_task_id: e.taskA, title: "Backfill rule", content: "Backfill content",
     }));
-    await api(`/v1/memory/${mem.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} });
+    await api(`/v1/memory/${mem.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
 
     const stub = env.CONTROL_PLANE.get(env.CONTROL_PLANE.idFromName("global-control-plane-v1"));
     const upserted: any[] = [];
