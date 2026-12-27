@@ -5484,7 +5484,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 400, body: { error: "PROJECT_ID_REQUIRED" } };
       }
 
-      if (principal.kind === "node" && !input.source_task_id) {
+      if (principal.kind === "node" && input.scope === "shared_skill" && !input.source_task_id) {
         return { status: 400, body: { error: "SOURCE_TASK_ID_REQUIRED" } };
       }
       if (targetProjectId && !this.assertProjectMemberSync(principal, targetProjectId)) {
