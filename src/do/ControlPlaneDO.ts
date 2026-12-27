@@ -43,6 +43,63 @@ export interface DoHttpResult {
   headers?: Record<string, string>;
 }
 
+type ClaimReasonCode =
+  | "NO_QUEUED_TASKS"
+  | "TASK_NOT_QUEUED"
+  | "PROJECT_NOT_ACTIVE"
+  | "NODE_NOT_IN_PROJECT"
+  | "NOT_AVAILABLE_YET"
+  | "ROLE_MISMATCH"
+  | "PROJECT_TOKEN_BUDGET_EXCEEDED"
+  | "DEPENDENCY_UNSATISFIED"
+  | "UPSTREAM_BLOCKED_OR_CANCELLED"
+  | "SKILL_MISMATCH";
+
+type ClaimCandidateRow = {
+  id: string;
+  project_id: string;
+  mission_id: string | null;
+  run_id: string | null;
+  target_role: NodeRole;
+  objective: string;
+  context_hash: string;
+  context_json: string;
+  acceptance_json: string;
+  constraints_json: string;
+  required_skills_json: string;
+  execution_method: string;
+  fallback_method: string | null;
+  fallback_config_json: string;
+  output_limit_words: number;
+  token_budget: number;
+  max_token_budget: number;
+  is_pilot: number;
+  lease_duration_secs: number;
+  max_runtime_secs: number;
+  started_at: string | null;
+  deadline_at: string | null;
+  fencing_token: number;
+  status: string;
+  available_at: string;
+  failover_eligible: number;
+};
+
+type TaskClaimCheckResult =
+  | { eligible: true; task: ClaimCandidateRow }
+  | { eligible: false; reason_code: ClaimReasonCode; detail: string; task_id: string | null };
+
+type ClaimEvaluation =
+  | { kind: "eligible"; task: ClaimCandidateRow; queued_checked: number }
+  | { kind: "task_ineligible"; reason_code: ClaimReasonCode; detail: string; task_id: string | null; queued_checked: number }
+  | {
+      kind: "node_gate";
+      gate: "NOT_FOUND" | "DISABLED" | "SCALED_DOWN" | "COOLDOWN" | "BUSY";
+      status: number;
+      body: any;
+      headers?: Record<string, string>;
+      detail: string;
+    };
+
 const LEASE_GRACE_SECS = 60;
 const DEFAULT_HEARTBEAT_ONLINE_TTL_SECS = 420;
 const DEFAULT_HEARTBEAT_STALE_TTL_SECS = 900;
@@ -1835,6 +1892,316 @@ export class ControlPlaneDO extends DurableObject<Env> {
     });
   }
 
+  private evaluateClaimEligibilitySync(
+    nodeId: string,
+    authRole?: NodeRole,
+    options: { taskId?: string; nowIso?: string } = {}
+  ): ClaimEvaluation {
+    const nowIso = options.nowIso ?? nowRfc3339();
+    const nowMs = parseRfc3339Ms(nowIso);
+    const cluster = this.getClusterStateSync();
+
+    const node = this.sql
+      .exec<{ id: string; role: NodeRole; status: string; cooldown_until: string | null; skills_json: string; elastic_only: number }>(
+        `SELECT id, role, status, cooldown_until, skills_json, elastic_only FROM nodes WHERE id = ? LIMIT 1`,
+        nodeId
+      )
+      .toArray()[0];
+    if (!node) {
+      return { kind: "node_gate", gate: "NOT_FOUND", status: 404, body: { error: "NODE_NOT_FOUND" }, detail: `Node ${nodeId} not found` };
+    }
+    if (node.status === "disabled") {
+      return { kind: "node_gate", gate: "DISABLED", status: 403, body: { error: "NODE_DISABLED" }, detail: `Node ${nodeId} is disabled` };
+    }
+
+    const isElasticNode = node.elastic_only === 1 || node.id === cluster.elastic_node_id;
+    if (isElasticNode && cluster.workload_mode === "LIGHT_ROUTINE" && cluster.elastic_scale_down === 1) {
+      return {
+        kind: "node_gate",
+        gate: "SCALED_DOWN",
+        status: 204,
+        headers: { "X-MuseHub-Scale-State": "scaled_down" },
+        body: null,
+        detail: `Node ${nodeId} is scaled down`,
+      };
+    }
+
+    if (node.cooldown_until && parseRfc3339Ms(node.cooldown_until) > nowMs) {
+      const retryAfter = Math.max(1, Math.ceil((parseRfc3339Ms(node.cooldown_until) - nowMs) / 1000));
+      return {
+        kind: "node_gate",
+        gate: "COOLDOWN",
+        status: 429,
+        headers: { "Retry-After": String(retryAfter) },
+        body: { error: "NODE_COOLDOWN", retry_after_seconds: retryAfter },
+        detail: `Node ${nodeId} is in cooldown`,
+      };
+    }
+
+    const active = this.sql
+      .exec<{ id: string; lease_expires_at: string }>(
+        `SELECT id, lease_expires_at FROM tasks WHERE assigned_node_id = ? AND status IN ('accepted', 'running') AND lease_expires_at > ? LIMIT 1`,
+        nodeId,
+        nowIso
+      )
+      .toArray()[0];
+    if (active) {
+      return {
+        kind: "node_gate",
+        gate: "BUSY",
+        status: 409,
+        body: { code: "node_busy", retryable: true, active_task_id: active.id, lease_expires_at: active.lease_expires_at },
+        detail: `Node ${nodeId} is busy with task ${active.id}`,
+      };
+    }
+
+    const effectiveRole = authRole ?? node.role;
+    const nodeSkills = new Set(safeJsonParse<string[]>(node.skills_json, []));
+
+    const evaluateTask = (taskId: string): TaskClaimCheckResult => {
+      const task = this.sql
+        .exec<ClaimCandidateRow>(
+          `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_hash, t.context_json,
+                  t.acceptance_json, t.constraints_json, t.required_skills_json,
+                  t.execution_method, t.fallback_method, t.fallback_config_json,
+                  t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
+                  t.lease_duration_secs, COALESCE(t.timeout_secs, t.max_runtime_secs) AS max_runtime_secs,
+                  t.started_at, t.deadline_at, t.fencing_token, t.status, t.available_at, t.failover_eligible
+           FROM tasks t WHERE t.id = ? LIMIT 1`,
+          taskId
+        )
+        .toArray()[0];
+      if (!task) {
+        return { eligible: false, reason_code: "TASK_NOT_QUEUED", detail: `Task ${taskId} not found`, task_id: taskId };
+      }
+      if (task.status !== "queued") {
+        return {
+          eligible: false,
+          reason_code: "TASK_NOT_QUEUED",
+          detail: `Task ${taskId} is ${task.status}, expected queued`,
+          task_id: taskId,
+        };
+      }
+
+      const project = this.sql
+        .exec<{ id: string; status: string; token_budget: number; token_reserved: number; token_used: number }>(
+          `SELECT id, status, token_budget, token_reserved, token_used FROM projects WHERE id = ? LIMIT 1`,
+          task.project_id
+        )
+        .toArray()[0];
+      if (!project || project.status !== "active") {
+        return {
+          eligible: false,
+          reason_code: "PROJECT_NOT_ACTIVE",
+          detail: project ? `Project ${task.project_id} is ${project.status}` : `Project ${task.project_id} not found`,
+          task_id: task.id,
+        };
+      }
+
+      const member = this.sql
+        .exec<{ node_id: string }>(
+          `SELECT node_id FROM project_nodes WHERE project_id = ? AND node_id = ? LIMIT 1`,
+          task.project_id,
+          nodeId
+        )
+        .toArray()[0];
+      if (!member) {
+        return {
+          eligible: false,
+          reason_code: "NODE_NOT_IN_PROJECT",
+          detail: `Node ${nodeId} is not a member of project ${task.project_id}`,
+          task_id: task.id,
+        };
+      }
+
+      const availableAtMs = parseRfc3339Ms(task.available_at);
+      if (Number.isFinite(availableAtMs) ? availableAtMs > nowMs : task.available_at > nowIso) {
+        return {
+          eligible: false,
+          reason_code: "NOT_AVAILABLE_YET",
+          detail: `Task ${task.id} is not available until ${task.available_at}`,
+          task_id: task.id,
+        };
+      }
+
+      const failoverEligible =
+        effectiveRole === "failover" &&
+        task.failover_eligible === 1 &&
+        task.target_role !== "qa" &&
+        task.target_role !== "planner";
+      if (task.target_role !== effectiveRole && !failoverEligible) {
+        return {
+          eligible: false,
+          reason_code: "ROLE_MISMATCH",
+          detail: `Task ${task.id} targets ${task.target_role}, node role is ${effectiveRole}`,
+          task_id: task.id,
+        };
+      }
+
+      if (
+        project.token_budget !== 0 &&
+        project.token_used + project.token_reserved + task.token_budget > project.token_budget
+      ) {
+        return {
+          eligible: false,
+          reason_code: "PROJECT_TOKEN_BUDGET_EXCEEDED",
+          detail: `Project ${project.id} token budget exhausted for task ${task.id}`,
+          task_id: task.id,
+        };
+      }
+
+      const deps = this.sql
+        .exec<{ depends_on_task_id: string; satisfied: number; upstream_status: string | null }>(
+          `SELECT td.depends_on_task_id, td.satisfied, up.status AS upstream_status
+           FROM task_dependencies td
+           LEFT JOIN tasks up ON up.id = td.depends_on_task_id
+           WHERE td.task_id = ?
+           ORDER BY td.depends_on_task_id ASC`,
+          task.id
+        )
+        .toArray();
+      const blockedUpstream = deps.find(
+        (d) =>
+          d.upstream_status !== null &&
+          (d.upstream_status === "blocked" || d.upstream_status === "cancelled" || d.upstream_status === "superseded")
+      );
+      if (blockedUpstream) {
+        return {
+          eligible: false,
+          reason_code: "UPSTREAM_BLOCKED_OR_CANCELLED",
+          detail: `Upstream task ${blockedUpstream.depends_on_task_id} is ${blockedUpstream.upstream_status}`,
+          task_id: task.id,
+        };
+      }
+      const unsatisfied = deps.find((d) => d.satisfied === 0);
+      if (unsatisfied) {
+        return {
+          eligible: false,
+          reason_code: "DEPENDENCY_UNSATISFIED",
+          detail: `Task ${task.id} depends on unresolved task ${unsatisfied.depends_on_task_id}`,
+          task_id: task.id,
+        };
+      }
+
+      const requiredSkills = safeJsonParse<string[]>(task.required_skills_json, []);
+      const missingSkills = requiredSkills.filter((skill) => !nodeSkills.has(skill));
+      if (missingSkills.length > 0) {
+        return {
+          eligible: false,
+          reason_code: "SKILL_MISMATCH",
+          detail: `Node ${nodeId} is missing required skills: ${missingSkills.join(", ")}`,
+          task_id: task.id,
+        };
+      }
+
+      return { eligible: true, task };
+    };
+
+    if (options.taskId) {
+      const result = evaluateTask(options.taskId);
+      if (result.eligible) {
+        return { kind: "eligible", task: result.task, queued_checked: 1 };
+      }
+      return {
+        kind: "task_ineligible",
+        reason_code: result.reason_code,
+        detail: result.detail,
+        task_id: result.task_id,
+        queued_checked: 1,
+      };
+    }
+
+    let offset = 0;
+    let checked = 0;
+    let topReason: ClaimReasonCode | null = null;
+    let topDetail: string | null = null;
+    let topTaskId: string | null = null;
+    const pageSize = 50;
+    while (true) {
+      const rows = this.sql
+        .exec<{ id: string }>(
+          `SELECT id FROM tasks WHERE status = 'queued' ORDER BY priority DESC, created_at ASC, id ASC LIMIT ? OFFSET ?`,
+          pageSize,
+          offset
+        )
+        .toArray();
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        checked += 1;
+        const result = evaluateTask(row.id);
+        if (result.eligible) {
+          return { kind: "eligible", task: result.task, queued_checked: checked };
+        }
+        if (topReason === null) {
+          topReason = result.reason_code;
+          topDetail = result.detail;
+          topTaskId = result.task_id;
+        }
+      }
+      if (rows.length < pageSize) break;
+      offset += pageSize;
+    }
+
+    return {
+      kind: "task_ineligible",
+      reason_code: topReason ?? "NO_QUEUED_TASKS",
+      detail: topDetail ?? "No queued tasks available",
+      task_id: topTaskId,
+      queued_checked: checked,
+    };
+  }
+
+  async checkClaimEligibility(nodeId: string, taskId?: string | null): Promise<DoHttpResult> {
+    return this.ctx.storage.transactionSync(() => {
+      const evaluation = this.evaluateClaimEligibilitySync(nodeId, undefined, {
+        taskId: taskId ?? undefined,
+      });
+      if (evaluation.kind === "node_gate") {
+        if (evaluation.gate === "NOT_FOUND") {
+          return { status: 404, body: { error: "NODE_NOT_FOUND", node_id: nodeId } };
+        }
+        if (evaluation.gate === "DISABLED") {
+          return { status: 403, body: { error: "NODE_DISABLED", node_id: nodeId } };
+        }
+        return {
+          status: 200,
+          body: {
+            node_id: nodeId,
+            task_id: taskId ?? null,
+            eligible: false,
+            reason_code: `NODE_${evaluation.gate}`,
+            detail: evaluation.detail,
+            queued_checked: 0,
+          },
+        };
+      }
+      if (evaluation.kind === "eligible") {
+        return {
+          status: 200,
+          body: {
+            node_id: nodeId,
+            task_id: evaluation.task.id,
+            eligible: true,
+            reason_code: null,
+            detail: null,
+            queued_checked: evaluation.queued_checked,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          node_id: nodeId,
+          task_id: evaluation.task_id,
+          eligible: false,
+          reason_code: evaluation.reason_code,
+          detail: evaluation.detail,
+          queued_checked: evaluation.queued_checked,
+        },
+      };
+    });
+  }
+
   async claimTask(
     nodeId: string,
     authRole: NodeRole,
@@ -1844,106 +2211,69 @@ export class ControlPlaneDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const hasMore = this.reconcileOverdueItemsSync();
       const nowIso = nowRfc3339();
-      const nowMs = parseRfc3339Ms(nowIso);
-      const cluster = this.getClusterStateSync();
+      const evaluation = this.evaluateClaimEligibilitySync(nodeId, authRole, {
+        taskId: strict?.task_id,
+        nowIso,
+      });
 
-      const node = this.sql
-        .exec<{ id: string; role: NodeRole; status: string; cooldown_until: string | null; skills_json: string; elastic_only: number }>(
-          `SELECT id, role, status, cooldown_until, skills_json, elastic_only FROM nodes WHERE id = ? LIMIT 1`,
-          nodeId
-        )
-        .toArray()[0];
-      if (!node) return { status: 404, body: { error: "NODE_NOT_FOUND" } };
-      if (node.status === "disabled") return { status: 403, body: { error: "NODE_DISABLED" } };
+      if (evaluation.kind === "node_gate") {
+        if (evaluation.gate === "SCALED_DOWN") {
+          this.sql.exec(`UPDATE nodes SET scale_state = 'scaled_down', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
+          this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
+          this.recomputeNextAlarmSync(hasMore);
+          return {
+            status: 204,
+            headers: {
+              ...(evaluation.headers ?? {}),
+              "X-MuseHub-Claim-Reason": "NODE_SCALED_DOWN",
+              "X-MuseHub-Queued-Checked": "0",
+            } as Record<string, string>,
+            body: null,
+          };
+        }
+        if (evaluation.gate === "NOT_FOUND" || evaluation.gate === "DISABLED") {
+          return { status: evaluation.status, body: evaluation.body };
+        }
 
-      const isElasticNode = node.elastic_only === 1 || node.id === cluster.elastic_node_id;
-      if (isElasticNode && cluster.workload_mode === "LIGHT_ROUTINE" && cluster.elastic_scale_down === 1) {
-        this.sql.exec(`UPDATE nodes SET scale_state = 'scaled_down', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
-        this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
-        this.recomputeNextAlarmSync(hasMore);
-        return {
-          status: 204,
-          headers: { "X-MuseHub-Scale-State": "scaled_down" } as Record<string, string>,
-          body: null,
-        };
+        this.sql.exec(`UPDATE nodes SET scale_state = 'active', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
+        if (evaluation.gate === "COOLDOWN") {
+          this.recomputeNextAlarmSync(hasMore);
+          return { status: evaluation.status, headers: evaluation.headers, body: evaluation.body };
+        }
+        if (evaluation.gate === "BUSY") {
+          this.bufferRoutineMetric(nodeId, "claim_busy", nowIso);
+          this.recomputeNextAlarmSync(hasMore);
+          return { status: evaluation.status, body: evaluation.body };
+        }
+        return { status: evaluation.status, headers: evaluation.headers, body: evaluation.body };
       }
 
       this.sql.exec(`UPDATE nodes SET scale_state = 'active', last_claim_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`, nowIso, nowIso, nowIso, nodeId);
 
-      if (node.cooldown_until && parseRfc3339Ms(node.cooldown_until) > nowMs) {
-        const retryAfter = Math.max(1, Math.ceil((parseRfc3339Ms(node.cooldown_until) - nowMs) / 1000));
-        this.recomputeNextAlarmSync(hasMore);
-        return {
-          status: 429,
-          headers: { "Retry-After": String(retryAfter) } as Record<string, string>,
-          body: { error: "NODE_COOLDOWN", retry_after_seconds: retryAfter },
-        };
-      }
-
-      const active = this.sql
-        .exec<{ id: string; lease_expires_at: string }>(`SELECT id, lease_expires_at FROM tasks WHERE assigned_node_id = ? AND status IN ('accepted', 'running') AND lease_expires_at > ? LIMIT 1`, nodeId, nowIso)
-        .toArray()[0];
-      if (active) {
-        this.bufferRoutineMetric(nodeId, "claim_busy", nowIso);
-        this.recomputeNextAlarmSync(hasMore);
-        return { status: 409, body: { code: "node_busy", retryable: true, active_task_id: active.id, lease_expires_at: active.lease_expires_at } };
-      }
-
-      const nodeSkills = new Set(safeJsonParse<string[]>(node.skills_json, []));
-      type ClaimCandidate = {
-        id: string; project_id: string; mission_id: string | null; run_id: string | null; target_role: NodeRole; objective: string;
-        context_hash: string;
-        context_json: string; acceptance_json: string; constraints_json: string; required_skills_json: string;
-        execution_method: string; fallback_method: string | null; fallback_config_json: string;
-        output_limit_words: number; token_budget: number; max_token_budget: number; is_pilot: number;
-        lease_duration_secs: number; max_runtime_secs: number; started_at: string | null; deadline_at: string | null; fencing_token: number;
-      };
-      let candidate: ClaimCandidate | undefined;
-      let offset = 0;
-      const pageSize = 50;
-      while (true) {
-        const strictFilter = strict ? " AND t.id = ?" : "";
-        const queryArgs: unknown[] = [nodeId, nowIso, authRole, authRole];
-        if (strict) queryArgs.push(strict.task_id);
-        queryArgs.push(pageSize, offset);
-        const batch = this.sql
-          .exec<ClaimCandidate>(
-            `SELECT t.id, t.project_id, t.mission_id, t.run_id, t.target_role, t.objective, t.context_hash, t.context_json,
-                    t.acceptance_json, t.constraints_json, t.required_skills_json,
-                    t.execution_method, t.fallback_method, t.fallback_config_json,
-                    t.output_limit_words, t.token_budget, t.max_token_budget, t.is_pilot,
-                    t.lease_duration_secs, COALESCE(t.timeout_secs, t.max_runtime_secs) AS max_runtime_secs, t.started_at, t.deadline_at, t.fencing_token
-             FROM tasks t
-             JOIN project_nodes pn ON pn.project_id = t.project_id AND pn.node_id = ?
-             JOIN projects p ON p.id = t.project_id AND p.status = 'active'
-             WHERE t.status = 'queued'
-               AND t.available_at <= ?
-               AND (t.target_role = ? OR (? = 'failover' AND t.failover_eligible = 1 AND t.target_role NOT IN ('qa', 'planner')))
-               AND (p.token_budget = 0 OR (p.token_used + p.token_reserved + t.token_budget) <= p.token_budget)
-               AND NOT EXISTS (SELECT 1 FROM task_dependencies td WHERE td.task_id = t.id AND td.satisfied = 0)
-               AND NOT EXISTS (SELECT 1 FROM task_dependencies td JOIN tasks up ON up.id = td.depends_on_task_id WHERE td.task_id = t.id AND up.status IN ('blocked', 'cancelled', 'superseded'))${strictFilter}
-             ORDER BY t.priority DESC, t.created_at ASC, t.id ASC
-             LIMIT ? OFFSET ?`,
-            ...queryArgs
-          )
-          .toArray();
-        candidate = batch.find((row) => {
-          const reqSkills = safeJsonParse<string[]>(row.required_skills_json, []);
-          return reqSkills.length === 0 || reqSkills.every((sk) => nodeSkills.has(sk));
-        });
-        if (candidate || batch.length < pageSize) break;
-        offset += pageSize;
-      }
-
-      if (!candidate) {
+      if (evaluation.kind === "task_ineligible") {
         if (strict) {
-          return { status: 409, body: { error: "TASK_NOT_CLAIMABLE" } };
+          return {
+            status: 409,
+            body: {
+              error: "TASK_NOT_CLAIMABLE",
+              reason_code: evaluation.reason_code,
+              detail: evaluation.detail,
+            },
+          };
         }
         this.bufferRoutineMetric(nodeId, "claim_empty", nowIso);
         this.recomputeNextAlarmSync(hasMore);
-        return { status: 204, body: null };
+        return {
+          status: 204,
+          headers: {
+            "X-MuseHub-Claim-Reason": evaluation.reason_code,
+            "X-MuseHub-Queued-Checked": String(evaluation.queued_checked),
+          } as Record<string, string>,
+          body: null,
+        };
       }
 
+      const candidate = evaluation.task;
       if (
         strict &&
         candidate.context_hash.toLowerCase() !== strict.expected_context_hash.toLowerCase()
@@ -5154,7 +5484,7 @@ export class ControlPlaneDO extends DurableObject<Env> {
         return { status: 400, body: { error: "PROJECT_ID_REQUIRED" } };
       }
 
-      if (principal.kind === "node" && !input.source_task_id) {
+      if (principal.kind === "node" && input.scope === "shared_skill" && !input.source_task_id) {
         return { status: 400, body: { error: "SOURCE_TASK_ID_REQUIRED" } };
       }
       if (targetProjectId && !this.assertProjectMemberSync(principal, targetProjectId)) {

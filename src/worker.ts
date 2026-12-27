@@ -648,8 +648,16 @@ app.post("/v1/nodes/:nodeId/claim", requireAuth("node"), async (c) => {
 
   const res = await getControlPlaneStub(c.env).claimTask(nodeId, principal.role, strict);
   if (res.status === 204) {
-    return new Response(null, { status: 204, headers: res.headers });
+    return new Response(null, { status: 204, headers: res.headers ?? {} });
   }
+  return c.json(res.body, res.status as 200, res.headers);
+});
+
+// Read-only dry-run claim eligibility check (no DB mutation)
+app.get("/v1/nodes/:nodeId/claim-eligibility", requireAuth("any"), async (c) => {
+  const nodeId = c.req.param("nodeId") ?? "";
+  const taskId = c.req.query("task_id") || null;
+  const res = await getControlPlaneStub(c.env).checkClaimEligibility(nodeId, taskId);
   return c.json(res.body, res.status as 200, res.headers);
 });
 
