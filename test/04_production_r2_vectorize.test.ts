@@ -168,7 +168,7 @@ describe("04 - Production Mode (R2 + Vectorize + Workers AI) & Edge Cases", () =
       },
     });
     const mem = (await p.json()) as any;
-    await api(`/v1/memory/${mem.memory_id}/promote`, { method: "POST", key: plannerKey, body: {} });
+    await api(`/v1/memory/${mem.memory_id}/promote`, { method: "POST", key: plannerKey, body: { approval_note: "ACC GAYUH WA test" } });
 
     const upsertedIds: string[] = [];
     const mockAi = {

@@ -23,6 +23,7 @@ import {
   MemoryRelationSchema,
   MemorySearchSchema,
   MemorySupersedeSchema,
+  MemoryRevokeSchema,
   QaReviewTaskSchema,
   SeedMvpSchema,
   QaVerifyProposalSchema,
@@ -1105,6 +1106,11 @@ app.post("/v1/memory/:memoryId/promote", requireAuth("any"), async (c) => {
   const parsed = parseJsonBody(c, MemoryPromoteSchema, true);
   if (!parsed.ok) return parsed.response;
 
+  const secretHit = guardSecretFields({ approval_note: parsed.data.approval_note });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
+
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).promoteMemory(
     memoryId,
@@ -1119,7 +1125,10 @@ app.post("/v1/memory/:memoryId/supersede", requireAuth("any"), async (c) => {
   const parsed = parseJsonBody(c, MemorySupersedeSchema);
   if (!parsed.ok) return parsed.response;
 
-  const secretHit = guardSecretFields({ reason: parsed.data.reason });
+  const secretHit = guardSecretFields({
+    reason: parsed.data.reason,
+    approval_note: parsed.data.approval_note,
+  });
   if (!secretHit.ok) {
     return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
   }
@@ -1129,19 +1138,30 @@ app.post("/v1/memory/:memoryId/supersede", requireAuth("any"), async (c) => {
     memoryId,
     parsed.data.new_memory_id,
     principal,
-    parsed.data.reason
+    parsed.data.reason,
+    parsed.data.approval_note
   );
   return c.json(res.body, res.status as 200);
 });
 
-app.post("/v1/memory/:memoryId/revoke", requireAuth("operator"), async (c) => {
+app.post("/v1/memory/:memoryId/revoke", requireAuth("any"), async (c) => {
   const principal = c.get("principal");
-  if (principal.kind !== "operator") return c.json({ error: "OPERATOR_AUTH_REQUIRED" }, 403);
+  const parsed = parseJsonBody(c, MemoryRevokeSchema, true);
+  if (!parsed.ok) return parsed.response;
+
+  const secretHit = guardSecretFields({
+    reason: parsed.data.reason,
+    approval_note: parsed.data.approval_note,
+  });
+  if (!secretHit.ok) {
+    return c.json({ error: "SECRET_DETECTED", field: secretHit.field }, 422);
+  }
 
   const memoryId = (c.req.param("memoryId") ?? "");
   const res = await getControlPlaneStub(c.env).revokeMemory(
     memoryId,
-    principal.operatorId
+    principal,
+    parsed.data
   );
   return c.json(res.body, res.status as 200);
 });
@@ -1187,6 +1207,26 @@ app.post("/v1/memory/search", requireAuth("any"), async (c) => {
   if (!parsed.ok) return parsed.response;
 
   const res = await getControlPlaneStub(c.env).searchMemory(principal, parsed.data);
+  return c.json(res.body, res.status as 200);
+});
+
+app.get("/v1/memory", requireAuth("any"), async (c) => {
+  const principal = c.get("principal");
+  const limitRaw = c.req.query("limit");
+  const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+  const includeExpiredRaw = c.req.query("include_expired");
+  const includeExpired =
+    includeExpiredRaw === undefined
+      ? undefined
+      : includeExpiredRaw === "true" || includeExpiredRaw === "1";
+  const res = await getControlPlaneStub(c.env).listMemories(principal, {
+    status: c.req.query("status") || undefined,
+    scope: c.req.query("scope") || undefined,
+    workstream: c.req.query("workstream") || undefined,
+    project_id: c.req.query("project_id") || undefined,
+    limit: Number.isFinite(limit) ? limit : undefined,
+    include_expired: includeExpired,
+  });
   return c.json(res.body, res.status as 200);
 });
 

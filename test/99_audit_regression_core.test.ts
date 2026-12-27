@@ -319,7 +319,7 @@ describe("Sprint 1A Hardening Regression — Core P0/P1 Probes", () => {
         },
       })
     );
-    expect((await api(`/v1/memory/${m.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: {} })).status).toBe(200);
+    expect((await api(`/v1/memory/${m.memory_id}/promote`, { method: "POST", key: e.plannerKey, body: { approval_note: "ACC GAYUH WA test" } })).status).toBe(200);
 
     const s1 = await j(await api("/v1/memory/search", { method: "POST", key: e.researchKey, body: { project_id: e.projectId, query: "caption pendek", workstream: "infographic" } }));
     const s2 = await j(await api("/v1/memory/search", { method: "POST", key: e.researchKey, body: { project_id: e.projectId, query: "caption pendek", filters: { run_id: "run_a" } } }));
@@ -332,7 +332,7 @@ describe("Sprint 1A Hardening Regression — Core P0/P1 Probes", () => {
     expect(s3.items.length).toBe(1);
   });
 
-  it("PROBE-12a: non-operator (planner) ditolak 403 saat promote ke shared_skill", async () => {
+  it("PROBE-12a: worker biasa ditolak 403, planner wajib approval_note lalu boleh promote ke shared_skill", async () => {
     const e = await seedMvp();
     const m = await j(
       await api("/v1/memory/propose", {
@@ -349,12 +349,26 @@ describe("Sprint 1A Hardening Regression — Core P0/P1 Probes", () => {
         },
       })
     );
-    const p = await api(`/v1/memory/${m.memory_id}/promote`, {
+    const workerAttempt = await api(`/v1/memory/${m.memory_id}/promote`, {
+      method: "POST",
+      key: e.researchKey,
+      body: { scope: "shared_skill", approval_note: "ACC GAYUH WA" },
+    });
+    expect(workerAttempt.status).toBe(403);
+
+    const plannerNoNote = await api(`/v1/memory/${m.memory_id}/promote`, {
       method: "POST",
       key: e.plannerKey,
       body: { scope: "shared_skill" },
     });
-    expect(p.status).toBe(403);
+    expect(plannerNoNote.status).toBe(400);
+
+    const plannerOk = await api(`/v1/memory/${m.memory_id}/promote`, {
+      method: "POST",
+      key: e.plannerKey,
+      body: { scope: "shared_skill", approval_note: "ACC GAYUH WA 2026-12-27" },
+    });
+    expect(plannerOk.status).toBe(200);
   });
 
   it("PROBE-12b: operator pun ditolak 422 saat promote ke shared_skill jika memuat run_id/mission_id/email/telepon", async () => {

@@ -329,7 +329,7 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     const promA = await api(`/v1/memory/${memABody.memory_id}/promote`, {
       method: "POST",
       key: env.plannerKey,
-      body: { status: "active", reason: "promote run A" },
+      body: { approval_note: "ACC GAYUH WA test", status: "active", reason: "promote run A" },
     });
     expect(promA.status).toBe(200);
 
@@ -648,7 +648,7 @@ describe("P0–P1 Pre-Audit & Parallel Run Hard-Gate Suite", () => {
     const promA = await api(`/v1/memory/${memABody.memory_id}/promote`, {
       method: "POST",
       key: env.plannerKey,
-      body: { status: "active", reason: "promote pilot 01" },
+      body: { approval_note: "ACC GAYUH WA test", status: "active", reason: "promote pilot 01" },
     });
     expect(promA.status).toBe(200);
 
